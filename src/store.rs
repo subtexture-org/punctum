@@ -1,0 +1,651 @@
+//! Per-soul Punctum store (`<soul>/.punctum/_ignore/`):
+//!   1. Append-only N-Quads trial log (`trials/YYYY-MM-DD.nq`) + Oxigraph (`oxigraph/`)
+//!      with `<punctum/NamedGraph/trials>` and `<punctum/NamedGraph/landscape>`
+//!      described in the unnamed graph (`punctum:NamedGraph`, `owner`, `visibility`).
+//!   2. In-memory live score table backed by binary/JSON sidecars (`models/scores.json`),
+//!      joined dynamically into SPARQL via `SERVICE <https://repolex.ai/ontology/punctum/score>`
+//!      (`ScoreServiceHandler`) so rapid swipe retraining never rewrites 250k+ graph triples.
+
+use crate::model::{
+    binary_entropy_normalized, ImageScore, TrialFormat, TrialOutcome, TrialRecord,
+};
+use chrono::{DateTime, FixedOffset, Local};
+use oxigraph::io::{RdfFormat, RdfSerializer};
+use oxigraph::model::{
+    GraphName, Literal, NamedNode, NamedOrBlankNode, Quad, Term, Triple,
+};
+use oxigraph::sparql::{QuerySolution, QuerySolutionIter, ServiceHandler, SparqlEvaluator, Variable};
+use oxigraph::store::Store;
+use oxiri::Iri;
+use rand::Rng;
+use spargebra::algebra::GraphPattern;
+use spargebra::term::{NamedNodePattern, TermPattern, TriplePattern};
+use std::collections::HashMap;
+use std::convert::Infallible;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
+
+pub const PUNCTUM_NS: &str = "https://repolex.ai/ontology/punctum/";
+pub const SCORE_SERVICE_IRI: &str = "https://repolex.ai/ontology/punctum/score";
+
+pub fn now() -> DateTime<FixedOffset> {
+    Local::now().fixed_offset()
+}
+
+pub fn new_id() -> String {
+    let ts = Local::now().format("%Y%m%d-%H%M%S");
+    let mut rng = rand::thread_rng();
+    let alphabet = b"23456789abcdefghjkmnpqrstuvwxyz";
+    let suffix: String = (0..8)
+        .map(|_| alphabet[rng.gen_range(0..alphabet.len())] as char)
+        .collect();
+    format!("{ts}-{suffix}")
+}
+
+pub struct PunctumStore {
+    pub org: String,
+    pub name: String,
+    pub base: String,
+    pub root: PathBuf,
+    pub data_dir: PathBuf,
+    pub store: Store,
+    pub trials_graph: NamedNode,
+    pub landscape_graph: NamedNode,
+    pub scores: Arc<RwLock<HashMap<String, ImageScore>>>,
+}
+
+impl PunctumStore {
+    /// Open or initialize `<root>/.punctum/_ignore/` for `(org, name)`.
+    pub fn open(org: impl Into<String>, name: impl Into<String>, root: &Path) -> anyhow::Result<Self> {
+        let org = org.into();
+        let name = name.into();
+        let base = format!("https://repolex.ai/{org}/{name}/");
+        let data_dir = root.join(".punctum/_ignore");
+        let oxi_dir = data_dir.join("oxigraph");
+        let trials_dir = data_dir.join("trials");
+        let models_dir = data_dir.join("models");
+        fs::create_dir_all(&oxi_dir)?;
+        fs::create_dir_all(&trials_dir)?;
+        fs::create_dir_all(&models_dir)?;
+
+        let store = Store::open(&oxi_dir)?;
+        let trials_graph = NamedNode::new(format!("{base}punctum/NamedGraph/trials"))?;
+        let landscape_graph = NamedNode::new(format!("{base}punctum/NamedGraph/landscape"))?;
+        let soul_iri = NamedNode::new(format!("{base}soul/Soul/{name}"))?;
+
+        let rdf_type = NamedNode::new("http://www.w3.org/1999/02/22-rdf-syntax-ns#type")?;
+        let ng_class = NamedNode::new(format!("{PUNCTUM_NS}NamedGraph"))?;
+        let p_owner = NamedNode::new(format!("{PUNCTUM_NS}owner"))?;
+        let p_vis = NamedNode::new(format!("{PUNCTUM_NS}visibility"))?;
+
+        // Describe both named graphs in the store's unnamed graph (Subtexture Standard §12):
+        // - `trials` defaults to `private` (raw psychological choices stay sovereign).
+        // - `landscape` defaults to `shared` (squaddies can read advisory regions/scores).
+        for (g, default_vis) in [(&trials_graph, "private"), (&landscape_graph, "shared")] {
+            let subj = NamedOrBlankNode::NamedNode(g.clone());
+            store.insert(&Quad::new(
+                subj.clone(),
+                rdf_type.clone(),
+                Term::NamedNode(ng_class.clone()),
+                GraphName::DefaultGraph,
+            ))?;
+            store.insert(&Quad::new(
+                subj.clone(),
+                p_owner.clone(),
+                Term::NamedNode(soul_iri.clone()),
+                GraphName::DefaultGraph,
+            ))?;
+            if store
+                .quads_for_pattern(Some((&subj).into()), Some((&p_vis).into()), None, Some(GraphName::DefaultGraph.as_ref()))
+                .next()
+                .is_none()
+            {
+                store.insert(&Quad::new(
+                    subj,
+                    p_vis.clone(),
+                    Term::Literal(Literal::new_simple_literal(default_vis)),
+                    GraphName::DefaultGraph,
+                ))?;
+            }
+        }
+
+        // Ensure default `<punctum/Axis/punctum>` exists in `<NamedGraph/landscape>`.
+        let default_axis = NamedNode::new(format!("{base}punctum/Axis/punctum"))?;
+        let axis_class = NamedNode::new(format!("{PUNCTUM_NS}Axis"))?;
+        let p_id = NamedNode::new(format!("{PUNCTUM_NS}id"))?;
+        let p_title = NamedNode::new(format!("{PUNCTUM_NS}title"))?;
+        let lg = GraphName::NamedNode(landscape_graph.clone());
+        store.insert(&Quad::new(
+            default_axis.clone(),
+            rdf_type,
+            Term::NamedNode(axis_class),
+            lg.clone(),
+        ))?;
+        store.insert(&Quad::new(
+            default_axis.clone(),
+            p_id,
+            Term::NamedNode(default_axis.clone()),
+            lg.clone(),
+        ))?;
+        store.insert(&Quad::new(
+            default_axis,
+            p_title,
+            Term::Literal(Literal::new_simple_literal("Punctum")),
+            lg,
+        ))?;
+
+        let scores_path = models_dir.join("scores.json");
+        let loaded_scores: HashMap<String, ImageScore> = if scores_path.exists() {
+            serde_json::from_str(&fs::read_to_string(&scores_path)?).unwrap_or_default()
+        } else {
+            HashMap::new()
+        };
+
+        Ok(Self {
+            org,
+            name,
+            base,
+            root: root.to_path_buf(),
+            data_dir,
+            store,
+            trials_graph,
+            landscape_graph,
+            scores: Arc::new(RwLock::new(loaded_scores)),
+        })
+    }
+
+    pub fn store_slug(&self) -> String {
+        format!("{}/{}", self.org, self.name)
+    }
+
+    pub fn resolve_iri(&self, raw: &str, default_class: &str) -> anyhow::Result<NamedNode> {
+        let trimmed = raw.trim().trim_start_matches('<').trim_end_matches('>');
+        if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+            Ok(NamedNode::new(trimmed)?)
+        } else if trimmed.contains('/') {
+            Ok(NamedNode::new(format!("{}{}", self.base, trimmed.trim_start_matches('/')))?)
+        } else {
+            Ok(NamedNode::new(format!("{}punctum/{default_class}/{trimmed}", self.base))?)
+        }
+    }
+
+    /// Record an immutable Trial: appends N-Quads to `trials/YYYY-MM-DD.nq`, inserts
+    /// into Oxigraph `<NamedGraph/trials>` (including RDF 1.2 triple-term candidate
+    /// annotations), and updates online running scores in memory.
+    pub fn record_trial(&self, trial: &TrialRecord) -> anyhow::Result<NamedNode> {
+        let expected = trial.trial_format.expected_candidates();
+        if trial.candidates.len() != expected {
+            anyhow::bail!(
+                "trialFormat {} requires {} candidates, got {}",
+                trial.trial_format.as_str(),
+                expected,
+                trial.candidates.len()
+            );
+        }
+
+        let trial_node = self.resolve_iri(&trial.id, "Trial")?;
+        let axis_node = self.resolve_iri(&trial.axis_id, "Axis")?;
+        let g = GraphName::NamedNode(self.trials_graph.clone());
+
+        let nn = |local: &str| NamedNode::new(format!("{PUNCTUM_NS}{local}"));
+        let rdf_type = NamedNode::new("http://www.w3.org/1999/02/22-rdf-syntax-ns#type")?;
+        let xsd_dt = NamedNode::new("http://www.w3.org/2001/XMLSchema#dateTime")?;
+        let xsd_int = NamedNode::new("http://www.w3.org/2001/XMLSchema#integer")?;
+        let xsd_double = NamedNode::new("http://www.w3.org/2001/XMLSchema#double")?;
+
+        let mut quads = Vec::new();
+        let subj = NamedOrBlankNode::NamedNode(trial_node.clone());
+
+        quads.push(Quad::new(subj.clone(), rdf_type, Term::NamedNode(nn("Trial")?), g.clone()));
+        quads.push(Quad::new(subj.clone(), nn("id")?, Term::NamedNode(trial_node.clone()), g.clone()));
+        quads.push(Quad::new(subj.clone(), nn("relatedToId")?, Term::NamedNode(axis_node), g.clone()));
+        if let Some(run_id) = &trial.run_id {
+            let run_node = self.resolve_iri(run_id, "Run")?;
+            quads.push(Quad::new(subj.clone(), nn("relatedToId")?, Term::NamedNode(run_node), g.clone()));
+        }
+        if let Some(stim_id) = &trial.stimulus_id {
+            let stim_node = self.resolve_iri(stim_id, "Stimulus")?;
+            quads.push(Quad::new(subj.clone(), nn("relatedToId")?, Term::NamedNode(stim_node), g.clone()));
+        }
+        quads.push(Quad::new(
+            subj.clone(),
+            nn("author")?,
+            Term::Literal(Literal::new_simple_literal(&trial.author)),
+            g.clone(),
+        ));
+        quads.push(Quad::new(
+            subj.clone(),
+            nn("trialFormat")?,
+            Term::Literal(Literal::new_simple_literal(trial.trial_format.as_str())),
+            g.clone(),
+        ));
+        quads.push(Quad::new(
+            subj.clone(),
+            nn("trialOutcome")?,
+            Term::Literal(Literal::new_simple_literal(trial.trial_outcome.as_str())),
+            g.clone(),
+        ));
+        quads.push(Quad::new(
+            subj.clone(),
+            nn("createdDate")?,
+            Term::Literal(Literal::new_typed_literal(trial.created_date.to_rfc3339(), xsd_dt)),
+            g.clone(),
+        ));
+        quads.push(Quad::new(
+            subj.clone(),
+            nn("isAfk")?,
+            Term::Literal(Literal::from(trial.is_afk)),
+            g.clone(),
+        ));
+
+        if let Some(strat) = trial.sampling_strategy {
+            quads.push(Quad::new(
+                subj.clone(),
+                nn("samplingStrategy")?,
+                Term::Literal(Literal::new_simple_literal(strat.as_str())),
+                g.clone(),
+            ));
+        }
+        if let Some(ms) = trial.decision_milliseconds {
+            quads.push(Quad::new(
+                subj.clone(),
+                nn("decisionMilliseconds")?,
+                Term::Literal(Literal::new_typed_literal(ms.to_string(), xsd_int.clone())),
+                g.clone(),
+            ));
+        }
+
+        let rdf_reifies = NamedNode::new("http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies")?;
+        let p_cand = nn("candidateId")?;
+        let p_slot = nn("slotIndex")?;
+        let p_prior = nn("priorScore")?;
+        let mut candidate_iris = Vec::with_capacity(trial.candidates.len());
+
+        for cand in &trial.candidates {
+            let img_node = self.resolve_iri(&cand.image_id, "Image")?;
+            candidate_iris.push(img_node.as_str().to_string());
+            let base_triple = Triple::new(
+                subj.clone(),
+                p_cand.clone(),
+                Term::NamedNode(img_node),
+            );
+            quads.push(Quad::new(
+                base_triple.subject.clone(),
+                base_triple.predicate.clone(),
+                base_triple.object.clone(),
+                g.clone(),
+            ));
+            // W3C RDF 1.2 reification (`<trial/slot/k> rdf:reifies <<( ?trial punctum:candidateId ?img )>>`)
+            // carrying display slotIndex and priorScore with a deterministic reifier IRI.
+            let slot_reifier = NamedOrBlankNode::NamedNode(NamedNode::new(format!(
+                "{}/slot/{}",
+                trial_node.as_str(),
+                cand.slot_index
+            ))?);
+            quads.push(Quad::new(
+                slot_reifier.clone(),
+                rdf_reifies.clone(),
+                Term::Triple(Box::new(base_triple)),
+                g.clone(),
+            ));
+            quads.push(Quad::new(
+                slot_reifier.clone(),
+                p_slot.clone(),
+                Term::Literal(Literal::new_typed_literal(cand.slot_index.to_string(), xsd_int.clone())),
+                g.clone(),
+            ));
+            if let Some(prior) = cand.prior_score {
+                quads.push(Quad::new(
+                    slot_reifier,
+                    p_prior.clone(),
+                    Term::Literal(Literal::new_typed_literal(format!("{prior:.6}"), xsd_double.clone())),
+                    g.clone(),
+                ));
+            }
+        }
+
+        let resolved_winner = if let Some(w) = &trial.winner_id {
+            let win_node = self.resolve_iri(w, "Image")?;
+            let win_str = win_node.as_str().to_string();
+            quads.push(Quad::new(subj, nn("winnerId")?, Term::NamedNode(win_node), g));
+            Some(win_str)
+        } else {
+            None
+        };
+
+        // 1. Append to daily `.nq` ledger first (durable ground truth).
+        let day_file = self
+            .data_dir
+            .join("trials")
+            .join(format!("{}.nq", trial.created_date.format("%Y-%m-%d")));
+        let mut serialized = Vec::new();
+        {
+            let mut ser = RdfSerializer::from_format(RdfFormat::NQuads).for_writer(&mut serialized);
+            for q in &quads {
+                ser.serialize_quad(q)?;
+            }
+            ser.finish()?;
+        }
+        let mut f = OpenOptions::new().create(true).append(true).open(day_file)?;
+        f.write_all(&serialized)?;
+
+        // 2. Insert into Oxigraph.
+        for q in &quads {
+            self.store.insert(q)?;
+        }
+
+        // 3. Update online Plackett-Luce / Bernoulli score sidecar for immediate feedback.
+        self.apply_online_score_step(
+            trial.trial_format,
+            trial.trial_outcome,
+            &candidate_iris,
+            resolved_winner.as_deref(),
+        )?;
+
+        Ok(trial_node)
+    }
+
+    fn apply_online_score_step(
+        &self,
+        format: TrialFormat,
+        outcome: TrialOutcome,
+        candidates: &[String],
+        winner: Option<&str>,
+    ) -> anyhow::Result<()> {
+        let mut map = self.scores.write().map_err(|_| anyhow::anyhow!("score lock poisoned"))?;
+        let lr = 0.35_f64;
+        match (format, outcome) {
+            (TrialFormat::Solo, TrialOutcome::Liked | TrialOutcome::Disliked) => {
+                if let Some(img) = candidates.first() {
+                    let entry = map.entry(img.clone()).or_default();
+                    let u = (entry.global_score.clamp(1e-4, 1.0 - 1e-4)
+                        / (1.0 - entry.global_score.clamp(1e-4, 1.0 - 1e-4)))
+                    .ln();
+                    let y = if outcome == TrialOutcome::Liked { 1.0 } else { 0.0 };
+                    let u_next = u + lr * (y - crate::model::sigmoid(u));
+                    let p_next = crate::model::sigmoid(u_next);
+                    entry.global_score = p_next;
+                    entry.uncertainty = binary_entropy_normalized(p_next);
+                }
+            }
+            (TrialFormat::Duel | TrialFormat::Quad, TrialOutcome::Selected) => {
+                if let Some(win_iri) = winner {
+                    if let Some(win_idx) = candidates.iter().position(|c| c == win_iri) {
+                        let utils: Vec<f64> = candidates
+                            .iter()
+                            .map(|c| {
+                                let p = map.get(c).copied().unwrap_or_default().global_score.clamp(1e-4, 1.0 - 1e-4);
+                                (p / (1.0 - p)).ln()
+                            })
+                            .collect();
+                        let grads = crate::model::plackett_luce_grad_wrt_utilities(&utils, win_idx);
+                        for (c, (u, g)) in candidates.iter().zip(utils.into_iter().zip(grads)) {
+                            let p_next = crate::model::sigmoid(u + lr * g);
+                            let entry = map.entry(c.clone()).or_default();
+                            entry.global_score = p_next;
+                            entry.uncertainty = binary_entropy_normalized(p_next);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+
+        // Recompute empirical within-squaddie-store percentiles (`storePercentile`)
+        // grouped by `{org}/{store}` prefix extracted from canonical Pan IRIs.
+        let mut by_store: HashMap<String, Vec<(String, f64)>> = HashMap::new();
+        for (iri, sc) in map.iter() {
+            let bucket = extract_pan_store_key(iri).unwrap_or_else(|| "_global".into());
+            by_store.entry(bucket).or_default().push((iri.clone(), sc.global_score));
+        }
+        for (_bucket, mut items) in by_store {
+            items.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+            let n = items.len();
+            for (rank, (iri, _)) in items.into_iter().enumerate() {
+                if let Some(entry) = map.get_mut(&iri) {
+                    entry.store_percentile = if n <= 1 {
+                        entry.global_score
+                    } else {
+                        rank as f64 / (n - 1) as f64
+                    };
+                }
+            }
+        }
+
+        let snapshot_json = serde_json::to_vec(&*map)?;
+        fs::write(self.data_dir.join("models/scores.json"), snapshot_json)?;
+        Ok(())
+    }
+
+    pub fn trial_count(&self) -> usize {
+        let Ok(rdf_type) = NamedNode::new("http://www.w3.org/1999/02/22-rdf-syntax-ns#type") else {
+            return 0;
+        };
+        let Ok(trial_cls) = NamedNode::new(format!("{PUNCTUM_NS}Trial")) else {
+            return 0;
+        };
+        let g = GraphName::NamedNode(self.trials_graph.clone());
+        self.store
+            .quads_for_pattern(
+                None,
+                Some((&rdf_type).into()),
+                Some(Term::NamedNode(trial_cls).as_ref()),
+                Some(g.as_ref()),
+            )
+            .count()
+    }
+
+    /// Build a `SparqlEvaluator` pre-wired with `SERVICE punctum:score` so SPARQL
+    /// queries can join live `globalScore`, `storePercentile`, and `uncertainty`
+    /// onto any `pan:Image` IRI without materializing float triples in RocksDB.
+    pub fn sparql_evaluator(&self) -> anyhow::Result<SparqlEvaluator> {
+        let service_node = NamedNode::new(SCORE_SERVICE_IRI)?;
+        let handler = ScoreServiceHandler {
+            scores: Arc::clone(&self.scores),
+        };
+        Ok(SparqlEvaluator::new().with_service_handler(service_node, handler))
+    }
+}
+
+fn extract_pan_store_key(iri: &str) -> Option<String> {
+    let rest = iri.strip_prefix("https://repolex.ai/")?;
+    let mut parts = rest.split('/');
+    let org = parts.next()?;
+    let store = parts.next()?;
+    Some(format!("{org}/{store}"))
+}
+
+/// Custom Oxigraph `ServiceHandler` answering `SERVICE punctum:score { ... }`.
+struct ScoreServiceHandler {
+    scores: Arc<RwLock<HashMap<String, ImageScore>>>,
+}
+
+impl ServiceHandler for ScoreServiceHandler {
+    type Error = Infallible;
+
+    fn handle(
+        &self,
+        pattern: &GraphPattern,
+        _base_iri: Option<&Iri<String>>,
+    ) -> Result<QuerySolutionIter<'static>, Self::Error> {
+        let mut triples = Vec::new();
+        collect_bgp_triples(pattern, &mut triples);
+
+        let mut subj_var: Option<Variable> = None;
+        let mut fixed_subj: Option<String> = None;
+        let mut global_var: Option<Variable> = None;
+        let mut pct_var: Option<Variable> = None;
+        let mut unc_var: Option<Variable> = None;
+
+        let p_global = format!("{PUNCTUM_NS}globalScore");
+        let p_pct = format!("{PUNCTUM_NS}storePercentile");
+        let p_unc = format!("{PUNCTUM_NS}uncertainty");
+
+        for tp in triples {
+            match &tp.subject {
+                TermPattern::Variable(v) => {
+                    if subj_var.is_none() {
+                        subj_var = Some(v.clone());
+                    }
+                }
+                TermPattern::NamedNode(nn) => {
+                    fixed_subj = Some(nn.as_str().to_string());
+                }
+                _ => {}
+            }
+            if let NamedNodePattern::NamedNode(pred) = &tp.predicate {
+                if let TermPattern::Variable(obj_v) = &tp.object {
+                    let ps = pred.as_str();
+                    if ps == p_global {
+                        global_var = Some(obj_v.clone());
+                    } else if ps == p_pct {
+                        pct_var = Some(obj_v.clone());
+                    } else if ps == p_unc {
+                        unc_var = Some(obj_v.clone());
+                    }
+                }
+            }
+        }
+
+        let mut vars = Vec::new();
+        if let Some(v) = &subj_var {
+            vars.push(v.clone());
+        }
+        for v in [&global_var, &pct_var, &unc_var].into_iter().flatten() {
+            if !vars.contains(v) {
+                vars.push(v.clone());
+            }
+        }
+        let variables: Arc<[Variable]> = vars.into();
+
+        let map_guard = self.scores.read().ok();
+        let mut rows: Vec<Result<QuerySolution, oxigraph::sparql::QueryEvaluationError>> = Vec::new();
+
+        if let Some(map) = map_guard {
+            let entries: Vec<(String, ImageScore)> = if let Some(iri) = fixed_subj {
+                let sc = map.get(&iri).copied().unwrap_or_default();
+                vec![(iri, sc)]
+            } else {
+                map.iter().map(|(k, &v)| (k.clone(), v)).collect()
+            };
+
+            for (iri, sc) in entries {
+                let Ok(node) = NamedNode::new(iri) else { continue };
+                let mut vals: Vec<Option<Term>> = Vec::with_capacity(variables.len());
+                for v in variables.iter() {
+                    if subj_var.as_ref() == Some(v) {
+                        vals.push(Some(Term::NamedNode(node.clone())));
+                    } else if global_var.as_ref() == Some(v) {
+                        vals.push(Some(Term::Literal(Literal::from(sc.global_score))));
+                    } else if pct_var.as_ref() == Some(v) {
+                        vals.push(Some(Term::Literal(Literal::from(sc.store_percentile))));
+                    } else if unc_var.as_ref() == Some(v) {
+                        vals.push(Some(Term::Literal(Literal::from(sc.uncertainty))));
+                    } else {
+                        vals.push(None);
+                    }
+                }
+                rows.push(Ok(QuerySolution::from((Arc::clone(&variables), vals))));
+            }
+        }
+
+        Ok(QuerySolutionIter::new(variables, rows.into_iter()))
+    }
+}
+
+fn collect_bgp_triples<'a>(pattern: &'a GraphPattern, out: &mut Vec<&'a TriplePattern>) {
+    match pattern {
+        GraphPattern::Bgp { patterns } => out.extend(patterns.iter()),
+        GraphPattern::Filter { inner, .. }
+        | GraphPattern::Project { inner, .. }
+        | GraphPattern::Distinct { inner }
+        | GraphPattern::Reduced { inner }
+        | GraphPattern::Slice { inner, .. }
+        | GraphPattern::OrderBy { inner, .. } => collect_bgp_triples(inner, out),
+        GraphPattern::Join { left, right } | GraphPattern::LeftJoin { left, right, .. } => {
+            collect_bgp_triples(left, out);
+            collect_bgp_triples(right, out);
+        }
+        _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{CandidateSlot, SamplingStrategy};
+    use oxigraph::sparql::QueryResults;
+
+    #[test]
+    fn trial_roundtrip_and_sparql_score_service() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let ps = PunctumStore::open("7r1pl3f0rc3", "goodlux", tmp.path()).expect("open store");
+
+        let img_a = "https://repolex.ai/7r1pl3f0rc3/s3lk13/pan/Image/20260904-034953-aaaa1111";
+        let img_b = "https://repolex.ai/7r1pl3f0rc3/s3lk13/pan/Image/20260904-034953-bbbb2222";
+        let img_c = "https://repolex.ai/7r1pl3f0rc3/kira/pan/Image/20260904-034953-cccc3333";
+        let img_d = "https://repolex.ai/7r1pl3f0rc3/forx/pan/Image/20260904-034953-dddd4444";
+
+        let trial = TrialRecord {
+            id: "20261124-001500-testquad".into(),
+            axis_id: "punctum".into(),
+            run_id: Some("run-01".into()),
+            stimulus_id: None,
+            author: "goodlux".into(),
+            trial_format: TrialFormat::Quad,
+            trial_outcome: TrialOutcome::Selected,
+            candidates: vec![
+                CandidateSlot { image_id: img_a.into(), slot_index: 0, prior_score: Some(0.5) },
+                CandidateSlot { image_id: img_b.into(), slot_index: 1, prior_score: Some(0.5) },
+                CandidateSlot { image_id: img_c.into(), slot_index: 2, prior_score: Some(0.5) },
+                CandidateSlot { image_id: img_d.into(), slot_index: 3, prior_score: Some(0.5) },
+            ],
+            winner_id: Some(img_a.into()),
+            sampling_strategy: Some(SamplingStrategy::CrossStore),
+            decision_milliseconds: Some(1840),
+            is_afk: false,
+            created_date: now(),
+        };
+
+        ps.record_trial(&trial).expect("record quad trial");
+        assert_eq!(ps.trial_count(), 1);
+
+        // Query both the stored RDF 1.2 trial AND the live `SERVICE punctum:score` join!
+        let sparql = format!(
+            "PREFIX punctum: <{PUNCTUM_NS}>
+             SELECT ?winner ?global ?pct ?unc WHERE {{
+               ?t a punctum:Trial ;
+                  punctum:winnerId ?winner .
+               SERVICE punctum:score {{
+                 ?winner punctum:globalScore ?global ;
+                         punctum:storePercentile ?pct ;
+                         punctum:uncertainty ?unc .
+               }}
+             }}"
+        );
+        let query = spargebra::SparqlParser::new()
+            .with_base_iri(&ps.base)
+            .unwrap()
+            .parse_query(&sparql)
+            .unwrap();
+        let mut prepared = ps.sparql_evaluator().unwrap().for_query(query);
+        prepared.dataset_mut().set_default_graph(vec![
+            GraphName::DefaultGraph,
+            GraphName::NamedNode(ps.trials_graph.clone()),
+            GraphName::NamedNode(ps.landscape_graph.clone()),
+        ]);
+        let QueryResults::Solutions(mut sols) = prepared.on_store(&ps.store).execute().unwrap() else {
+            panic!("expected solutions");
+        };
+        let row = sols.next().expect("one row").expect("valid solution");
+        assert_eq!(row.get("winner").unwrap().to_string(), format!("<{img_a}>"));
+        let Term::Literal(gl_lit) = row.get("global").unwrap() else { panic!("literal") };
+        let gl: f64 = gl_lit.value().parse().unwrap();
+        assert!(gl > 0.5, "winner globalScore must rise above 0.5, got {gl}");
+        let Term::Literal(pct_lit) = row.get("pct").unwrap() else { panic!("literal") };
+        let pct: f64 = pct_lit.value().parse().unwrap();
+        assert!((pct - 1.0).abs() < 1e-9, "winner of 2 s3lk13 images must be 1.0 percentile in s3lk13 store, got {pct}");
+    }
+}

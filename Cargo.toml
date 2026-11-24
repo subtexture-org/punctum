@@ -1,0 +1,48 @@
+[package]
+name = "punctum"
+version = "0.1.0"
+edition = "2021"
+description = "Punctum — standalone non-verbal preference engine for Subtexture: rapid 1-up/2-up/4-up trials, feature-space gray-zone discovery, cross-squaddie dual-baseline scoring, and non-blocking prompt advice."
+license = "Apache-2.0"
+repository = "https://github.com/repolex-ai/punctum"
+
+[lib]
+name = "punctum"
+path = "src/lib.rs"
+
+[[bin]]
+name = "punctumd"
+path = "src/bin/punctumd.rs"
+
+[[bin]]
+name = "punctum"
+path = "src/bin/punctum.rs"
+
+[dependencies]
+# Shared identity check across Subtexture daemons (pand, raveld, horaed, syrinx).
+tessera = { git = "https://github.com/repolex-ai/tessera", rev = "1142eb66066624ebfa405b7679b3731e72b8fc4f" }
+# Oxigraph 0.5.6 with RDF 1.2 triple terms for candidate slotIndex / priorScore annotations.
+oxigraph = { version = "0.5.6", features = ["rdf-12"] }
+spargebra = { version = "0.4.6", features = ["sparql-12"] }
+oxiri = "0.2"
+# Shared OWL 2 QL query rewriter (m4xx's crate).
+calamus = { git = "https://github.com/repolex-ai/calamus", rev = "3d94fd0", features = ["turtle"] }
+
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_urlencoded = "0.7"
+toml = "0.8"
+chrono = { version = "0.4", features = ["serde"] }
+rand = "0.8"
+sha2 = "0.10"
+
+axum = "0.8"
+utoipa = { version = "5", features = ["axum_extras", "chrono"] }
+utoipa-swagger-ui = { version = "9", features = ["axum"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "net", "sync", "time"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "blocking"] }
+
+[dev-dependencies]
+tempfile = "3"
+ed25519-dalek = "2"
