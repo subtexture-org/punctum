@@ -440,7 +440,7 @@ impl PunctumStore {
                     entry.uncertainty = binary_entropy_normalized(p_next);
                 }
             }
-            (TrialFormat::Duel | TrialFormat::Quad, TrialOutcome::Selected) => {
+            (TrialFormat::Duel | TrialFormat::Trio | TrialFormat::Quad, TrialOutcome::Selected) => {
                 if let Some(win_iri) = winner {
                     if let Some(win_idx) = candidates.iter().position(|c| c == win_iri) {
                         let utils: Vec<f64> = candidates

@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 pub enum TrialFormat {
     Solo,
     Duel,
+    Trio,
     Quad,
 }
 
@@ -21,6 +22,7 @@ impl TrialFormat {
         match self {
             Self::Solo => "solo",
             Self::Duel => "duel",
+            Self::Trio => "trio",
             Self::Quad => "quad",
         }
     }
@@ -29,6 +31,7 @@ impl TrialFormat {
         match self {
             Self::Solo => 1,
             Self::Duel => 2,
+            Self::Trio => 3,
             Self::Quad => 4,
         }
     }

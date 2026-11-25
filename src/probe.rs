@@ -97,7 +97,7 @@ impl TrainedProbe {
                         }
                     }
                 }
-                (TrialFormat::Duel | TrialFormat::Quad, TrialOutcome::Selected) => {
+                (TrialFormat::Duel | TrialFormat::Trio | TrialFormat::Quad, TrialOutcome::Selected) => {
                     if let Some(win_iri) = &t.winner_id {
                         let mut vecs = Vec::with_capacity(t.candidates.len());
                         let mut win_idx = None;
@@ -122,7 +122,7 @@ impl TrainedProbe {
                         }
                     }
                 }
-                (TrialFormat::Duel | TrialFormat::Quad, TrialOutcome::None) => {
+                (TrialFormat::Duel | TrialFormat::Trio | TrialFormat::Quad, TrialOutcome::None) => {
                     // Explicit "none pierced" -> soft negative anchor on each candidate.
                     for c in &t.candidates {
                         if let Some(v) = pool.get_vector_by_iri(&c.image_id) {
@@ -580,6 +580,12 @@ mod tests {
         assert_eq!(quads.len(), 2);
         for q in &quads {
             assert_eq!(q.candidates.len(), 4);
+        }
+
+        let trios = sample_queue(&pool, &scores, &judged, TrialFormat::Trio, 2, None, None);
+        assert_eq!(trios.len(), 2);
+        for t in &trios {
+            assert_eq!(t.candidates.len(), 3);
         }
 
         // Marking an image rejected immediately excludes it from future slates.
