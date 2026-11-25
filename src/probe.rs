@@ -1,39 +1,46 @@
-//! Generalizing preference probe & active 60/20/20 + MMR slate sampler.
+//! Generalizing preference probe & active 60/20/20 + MMR queue sampler.
 //!
-//! - Trains a 5-head bootstrap-perturbed L2-regularized linear ensemble over
-//!   2,048-d `qwen3-vl-embedding-2b` vectors using **unified Solo Bernoulli +
-//!   Duel/Quad Plackett-Luce** losses with 21-day exponential temporal decay.
-//! - Propagates `globalScore`, within-squaddie `storePercentile`, and epistemic
-//!   `uncertainty` across every image in the `VectorPool` (147,604+ images).
-//! - Assembles `solo` (1-up), `duel` (2-up), or `quad` (4-up) active slates
-//!   with 60% gray-zone / 20% confirm / 20% explore + MMR (gamma = 0.4) and
-//!   cosine distance floor (> 0.04) so seed-twins never collide on one screen.
+//! Architecture:
+//!   - **5-head bootstrap ensemble of L2-regularized linear probes** trained on
+//!     the vectors of images appearing in a judge's trials (fetched via `pand`
+//!     `POST /pan/{org}/{store}/vectors`), using unified **Solo Bernoulli +
+//!     Duel/Trio/Quad Plackett-Luce** losses with 21-day exponential temporal decay.
+//!   - **In-place Pan scoring:** `TrainedProbe::heads_and_bias()` hands the 5
+//!     weight vectors + biases to `pand` `POST /pan/{org}/{store}/score`, which
+//!     scores every non-rejected image in-place and returns `top`, `gray_zone`,
+//!     and `random` slices (plus optional `all` scores for `SERVICE punctum:score`).
+//!   - **Active Queue (`sample_queue_from_shortlist`):** 60% `gray-zone`,
+//!     20% `confirm`, 20% `explore` — deduplicated via MMR (`gamma = 0.4`) with
+//!     a cosine distance floor (`> 0.04`) inside every `duel`/`trio`/`quad` slate
+//!     using only the ~256 shortlist vectors.
 
 use crate::model::{
     binary_entropy_normalized, plackett_luce_grad_wrt_utilities, sigmoid, temporal_sample_weight,
-    CandidateSlot, ImageScore, SamplingStrategy, TrialFormat, TrialOutcome, TrialRecord,
+    CandidateSlot, SamplingStrategy, TrialFormat, TrialOutcome, TrialRecord,
 };
-use crate::vectors::{dot, VectorPool};
+#[cfg(test)]
+use crate::model::ImageScore;
 use chrono::{DateTime, FixedOffset};
 use rand::seq::SliceRandom;
-use rand::{Rng, SeedableRng};
-use serde::{Deserialize, Serialize};
+use rand::Rng;
+use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 
 const ENSEMBLE_HEADS: usize = 5;
-const MIN_COSINE_DISTANCE_IN_SLATE: f32 = 0.04; // dot < 0.96
+const L2_LAMBDA: f32 = 0.08;
+const TRAIN_EPOCHS: usize = 45;
+const TRAIN_LR: f32 = 0.25;
 const MMR_GAMMA: f64 = 0.4;
+const MIN_COSINE_DISTANCE: f32 = 0.04;
 
-#[derive(Clone, Debug, Serialize, Deserialize, utoipa::ToSchema)]
+#[derive(Clone, Debug, Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct QueueSlate {
     pub sampling_strategy: SamplingStrategy,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub stimulus_id: Option<String>,
     pub candidates: Vec<CandidateSlot>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, utoipa::ToSchema)]
+#[derive(Clone, Debug, Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct QueueResponse {
     pub slates: Vec<QueueSlate>,
@@ -47,53 +54,90 @@ struct LinearHead {
 
 #[derive(Clone, Debug)]
 pub struct TrainedProbe {
-    pub dim: usize,
+    dim: usize,
     heads: Vec<LinearHead>,
-    pub trial_count: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct ShortlistCandidate {
+    pub image_iri: String,
+    pub mean: f64,
+    pub std: f64,
+    pub percentile: f64,
+    pub uncertainty: f64,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Shortlist {
+    pub top: Vec<ShortlistCandidate>,
+    pub gray_zone: Vec<ShortlistCandidate>,
+    pub random: Vec<ShortlistCandidate>,
+    pub vectors: HashMap<String, Vec<f32>>,
+}
+
+pub fn uncertainty_from_mean_std(mean: f64, std: f64) -> f64 {
+    let entropy = binary_entropy_normalized(mean);
+    (0.65 * entropy + 0.35 * (std * 4.0).clamp(0.0, 1.0)).clamp(0.0, 1.0)
 }
 
 enum TrainingExample {
     Solo {
         vec: Vec<f32>,
         liked: bool,
-        weight: f64,
+        weight: f32,
     },
     Slate {
         vecs: Vec<Vec<f32>>,
         winner_idx: usize,
-        weight: f64,
+        weight: f32,
     },
 }
 
 impl TrainedProbe {
-    /// Fit a 5-head bootstrap L2-regularized linear ensemble over all trials that
-    /// resolve into `pool`, applying 21-day half-life temporal decay.
-    pub fn fit(
+    pub fn dim(&self) -> usize {
+        self.dim
+    }
+
+    pub fn heads_and_bias(&self) -> (Vec<Vec<f32>>, Vec<f32>) {
+        let heads = self.heads.iter().map(|h| h.weights.clone()).collect();
+        let bias = self.heads.iter().map(|h| h.bias).collect();
+        (heads, bias)
+    }
+
+    /// Fit a 5-head bootstrap ensemble probe from `trials` using only the vectors
+    /// of images appearing in those trials. Returns `None` if fewer than 3 usable
+    /// examples exist.
+    pub fn fit_from_vectors(
+        dim: usize,
+        vectors: &HashMap<String, Vec<f32>>,
         trials: &[TrialRecord],
-        pool: &VectorPool,
-        now_dt: DateTime<FixedOffset>,
+        now: DateTime<FixedOffset>,
     ) -> Option<Self> {
-        let mut examples = Vec::new();
+        if dim == 0 || vectors.is_empty() {
+            return None;
+        }
+        let mut examples: Vec<TrainingExample> = Vec::new();
+
         for t in trials {
-            // Purge any trial containing a rejected (broken/mutant) image so defects
-            // never corrupt the aesthetic taste boundary.
-            if t.candidates.iter().any(|c| pool.is_rejected(&c.image_id)) {
+            if t.is_afk {
                 continue;
             }
-            let age_days = (now_dt - t.created_date).num_seconds().max(0) as f64 / 86_400.0;
-            let weight = temporal_sample_weight(age_days, None, 21.0, 7.0, 0.0);
+            let age_days = (now - t.created_date).num_seconds().max(0) as f64 / 86_400.0;
+            let weight = temporal_sample_weight(age_days, None, 21.0, 7.0, 0.5) as f32;
             if weight < 1e-4 {
                 continue;
             }
             match (t.trial_format, t.trial_outcome) {
                 (TrialFormat::Solo, TrialOutcome::Liked | TrialOutcome::Disliked) => {
                     if let Some(c) = t.candidates.first() {
-                        if let Some(v) = pool.get_vector_by_iri(&c.image_id) {
-                            examples.push(TrainingExample::Solo {
-                                vec: v,
-                                liked: t.trial_outcome == TrialOutcome::Liked,
-                                weight,
-                            });
+                        if let Some(v) = vectors.get(&c.image_id) {
+                            if v.len() == dim {
+                                examples.push(TrainingExample::Solo {
+                                    vec: v.clone(),
+                                    liked: t.trial_outcome == TrialOutcome::Liked,
+                                    weight,
+                                });
+                            }
                         }
                     }
                 }
@@ -101,14 +145,14 @@ impl TrainedProbe {
                     if let Some(win_iri) = &t.winner_id {
                         let mut vecs = Vec::with_capacity(t.candidates.len());
                         let mut win_idx = None;
-                        for (i, c) in t.candidates.iter().enumerate() {
-                            if let Some(v) = pool.get_vector_by_iri(&c.image_id) {
-                                if &c.image_id == win_iri {
-                                    win_idx = Some(vecs.len());
+                        for c in &t.candidates {
+                            if let Some(v) = vectors.get(&c.image_id) {
+                                if v.len() == dim {
+                                    if &c.image_id == win_iri {
+                                        win_idx = Some(vecs.len());
+                                    }
+                                    vecs.push(v.clone());
                                 }
-                                vecs.push(v);
-                            } else {
-                                let _ = i;
                             }
                         }
                         if let Some(wi) = win_idx {
@@ -123,14 +167,15 @@ impl TrainedProbe {
                     }
                 }
                 (TrialFormat::Duel | TrialFormat::Trio | TrialFormat::Quad, TrialOutcome::None) => {
-                    // Explicit "none pierced" -> soft negative anchor on each candidate.
                     for c in &t.candidates {
-                        if let Some(v) = pool.get_vector_by_iri(&c.image_id) {
-                            examples.push(TrainingExample::Solo {
-                                vec: v,
-                                liked: false,
-                                weight: weight * 0.5,
-                            });
+                        if let Some(v) = vectors.get(&c.image_id) {
+                            if v.len() == dim {
+                                examples.push(TrainingExample::Solo {
+                                    vec: v.clone(),
+                                    liked: false,
+                                    weight: weight * 0.5,
+                                });
+                            }
                         }
                     }
                 }
@@ -142,234 +187,185 @@ impl TrainedProbe {
             return None;
         }
 
-        let dim = pool.dim();
-        let l2_reg = 0.05_f32;
-        let epochs = 40;
-        let lr = 0.15_f32;
+        let mut rng = rand::thread_rng();
         let mut heads = Vec::with_capacity(ENSEMBLE_HEADS);
 
-        for h in 0..ENSEMBLE_HEADS {
-            let mut rng = rand::rngs::StdRng::seed_from_u64(0x9E37_79B9_7F4A_7C15 ^ (h as u64));
-            // Deterministic bootstrap weights for epistemic disagreement across heads.
-            let sample_mults: Vec<f64> = (0..examples.len())
-                .map(|_| if h == 0 { 1.0 } else { rng.gen_range(0.5_f64..1.5_f64) })
-                .collect();
-
-            let mut w = vec![0.0_f32; dim];
-            let mut b = 0.0_f32;
-            let mut grad_w = vec![0.0_f32; dim];
-
-            for epoch in 0..epochs {
-                let step = lr / (1.0 + 0.04 * epoch as f32);
-                grad_w.fill(0.0);
-                let mut grad_b = 0.0_f32;
-                let mut total_w = 0.0_f64;
-
-                for (ex, &mult) in examples.iter().zip(sample_mults.iter()) {
-                    match ex {
-                        TrainingExample::Solo { vec, liked, weight } => {
-                            let ew = weight * mult;
-                            total_w += ew;
-                            let u = (dot(&w, vec) + b) as f64;
-                            let p = sigmoid(u);
-                            let y = if *liked { 1.0 } else { 0.0 };
-                            let err = ((y - p) * ew) as f32;
-                            for (g, &x) in grad_w.iter_mut().zip(vec.iter()) {
-                                *g += err * x;
-                            }
-                            grad_b += err;
-                        }
-                        TrainingExample::Slate {
-                            vecs,
-                            winner_idx,
-                            weight,
-                        } => {
-                            let ew = weight * mult;
-                            total_w += ew;
-                            let utils: Vec<f64> =
-                                vecs.iter().map(|v| (dot(&w, v) + b) as f64).collect();
-                            let grads = plackett_luce_grad_wrt_utilities(&utils, *winner_idx);
-                            for (v, g_u) in vecs.iter().zip(grads.into_iter()) {
-                                let coeff = (g_u * ew) as f32;
-                                for (g, &x) in grad_w.iter_mut().zip(v.iter()) {
-                                    *g += coeff * x;
-                                }
-                            }
-                        }
-                    }
+        for head_idx in 0..ENSEMBLE_HEADS {
+            let mut mult = vec![0.0_f32; examples.len()];
+            if head_idx == 0 {
+                mult.fill(1.0);
+            } else {
+                for _ in 0..examples.len() {
+                    let pick = rng.gen_range(0..examples.len());
+                    mult[pick] += 1.0;
                 }
-
-                let inv = 1.0 / (total_w.max(1e-6) as f32);
-                for (wi, &gi) in w.iter_mut().zip(grad_w.iter()) {
-                    *wi += step * (gi * inv - l2_reg * *wi);
-                }
-                b += step * (grad_b * inv);
             }
-
-            heads.push(LinearHead { weights: w, bias: b });
+            heads.push(fit_single_head(dim, &examples, &mult));
         }
 
-        Some(Self {
-            dim,
-            heads,
-            trial_count: examples.len(),
-        })
+        Some(Self { dim, heads })
     }
 
-    /// Score every image in `pool` using the hydrated `f16` matrix (or direct fallback),
-    /// producing `globalScore`, within-squaddie `storePercentile`, and epistemic `uncertainty`.
-    pub fn score_pool(&self, pool: &VectorPool) -> HashMap<String, ImageScore> {
-        let (_dim, items, _store_indices, _rejected) = pool.snapshot_items();
-        let n = items.len();
-        if n == 0 || self.heads.is_empty() {
-            return HashMap::new();
-        }
-        let h_count = self.heads.len() as f64;
-        let mut head_probs: Vec<Vec<f64>> = Vec::with_capacity(self.heads.len());
-
-        for head in &self.heads {
-            if let Some(dots) = pool.dot_all(&head.weights) {
-                let probs: Vec<f64> = dots
-                    .into_iter()
-                    .map(|d| sigmoid((d + head.bias) as f64))
-                    .collect();
-                head_probs.push(probs);
-            } else {
-                let mut probs = Vec::with_capacity(n);
-                for i in 0..n {
-                    let p = pool
-                        .get_vector(i)
-                        .map(|v| sigmoid((dot(&head.weights, &v) + head.bias) as f64))
-                        .unwrap_or(0.5);
-                    probs.push(p);
-                }
-                head_probs.push(probs);
-            }
-        }
-
-        let mut raw_scores = Vec::with_capacity(n);
-        let mut by_store: HashMap<&str, Vec<(usize, f64)>> = HashMap::new();
-
-        for i in 0..n {
-            let mut mean_p = 0.0_f64;
-            for hp in &head_probs {
-                mean_p += hp[i];
-            }
-            mean_p /= h_count;
-
-            let mut var_p = 0.0_f64;
-            for hp in &head_probs {
-                let diff = hp[i] - mean_p;
-                var_p += diff * diff;
-            }
-            let std_p = (var_p / h_count).sqrt();
-            let entropy = binary_entropy_normalized(mean_p);
-            let uncertainty = (0.65 * entropy + 0.35 * (std_p * 4.0).clamp(0.0, 1.0)).clamp(0.0, 1.0);
-
-            raw_scores.push(ImageScore {
-                global_score: mean_p,
-                store_percentile: mean_p,
-                uncertainty,
-            });
-            by_store
-                .entry(items[i].pan_store.as_str())
-                .or_default()
-                .push((i, mean_p));
-        }
-
-        for (_store, mut bucket) in by_store {
-            bucket.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
-            let m = bucket.len();
-            for (rank, (idx, _)) in bucket.into_iter().enumerate() {
-                raw_scores[idx].store_percentile = if m <= 1 {
-                    raw_scores[idx].global_score
-                } else {
-                    rank as f64 / (m - 1) as f64
-                };
-            }
-        }
-
-        let mut out = HashMap::with_capacity(n);
-        for (item, sc) in items.iter().zip(raw_scores.into_iter()) {
-            out.insert(item.image_iri.clone(), sc);
+    #[cfg(test)]
+    pub fn score_vectors(&self, vectors: &HashMap<String, Vec<f32>>) -> HashMap<String, ImageScore> {
+        let h_count = self.heads.len().max(1) as f64;
+        let mut out = HashMap::with_capacity(vectors.len());
+        for (iri, vec) in vectors {
+            let probs: Vec<f64> = self
+                .heads
+                .iter()
+                .map(|h| sigmoid((dot(&h.weights, vec) + h.bias) as f64))
+                .collect();
+            let mean_p = probs.iter().sum::<f64>() / h_count;
+            let var_p = probs.iter().map(|p| (p - mean_p).powi(2)).sum::<f64>() / h_count;
+            let std_p = var_p.sqrt();
+            out.insert(
+                iri.clone(),
+                ImageScore {
+                    global_score: mean_p,
+                    store_percentile: mean_p,
+                    uncertainty: uncertainty_from_mean_std(mean_p, std_p),
+                },
+            );
         }
         out
     }
 }
 
-/// Assemble `limit` active-learning slates (`solo`, `duel`, or `quad`) from `pool`:
-///   - Warm-start (`< 5` judged images): balanced cross-store `"explore"` slates.
-///   - Trained (`>= 5` judged images): 60% `gray-zone` (`p in [0.38, 0.62]`),
-///     20% `confirm` (`p > 0.80`), 20% `explore` — deduplicated via MMR (`gamma = 0.4`)
-///     with cosine distance floor (`> 0.04`) inside every `duel`/`quad` slate.
-pub fn sample_queue(
-    pool: &VectorPool,
-    scores: &HashMap<String, ImageScore>,
+fn fit_single_head(dim: usize, examples: &[TrainingExample], mult: &[f32]) -> LinearHead {
+    let mut w = vec![0.0_f32; dim];
+    let mut b = 0.0_f32;
+    let total_w: f32 = examples
+        .iter()
+        .zip(mult.iter())
+        .map(|(ex, &m)| {
+            let ew = match ex {
+                TrainingExample::Solo { weight, .. } | TrainingExample::Slate { weight, .. } => *weight,
+            };
+            ew * m
+        })
+        .sum::<f32>()
+        .max(1.0);
+
+    let mut grad_w = vec![0.0_f32; dim];
+
+    for epoch in 0..TRAIN_EPOCHS {
+        grad_w.fill(0.0);
+        let mut grad_b = 0.0_f32;
+
+        for (ex, &m) in examples.iter().zip(mult.iter()) {
+            if m <= 0.0 {
+                continue;
+            }
+            match ex {
+                TrainingExample::Solo { vec, liked, weight } => {
+                    let u = dot(&w, vec) + b;
+                    let p = sigmoid(u as f64) as f32;
+                    let y = if *liked { 1.0_f32 } else { 0.0_f32 };
+                    let coeff = (y - p) * (*weight) * m;
+                    for (gw, &x) in grad_w.iter_mut().zip(vec.iter()) {
+                        *gw += coeff * x;
+                    }
+                    grad_b += coeff;
+                }
+                TrainingExample::Slate {
+                    vecs,
+                    winner_idx,
+                    weight,
+                } => {
+                    let utils: Vec<f64> = vecs.iter().map(|v| (dot(&w, v) + b) as f64).collect();
+                    let pl_grads = plackett_luce_grad_wrt_utilities(&utils, *winner_idx);
+                    for (v, g) in vecs.iter().zip(pl_grads.into_iter()) {
+                        let coeff = (g as f32) * (*weight) * m;
+                        for (gw, &x) in grad_w.iter_mut().zip(v.iter()) {
+                            *gw += coeff * x;
+                        }
+                    }
+                }
+            }
+        }
+
+        let step = TRAIN_LR / (1.0 + 0.04 * epoch as f32);
+        for i in 0..dim {
+            let g = grad_w[i] / total_w - L2_LAMBDA * w[i];
+            w[i] += step * g;
+        }
+        b += step * (grad_b / total_w);
+    }
+
+    LinearHead { weights: w, bias: b }
+}
+
+/// Assemble `limit` active-learning slates (`solo`, `duel`, `trio`, or `quad`)
+/// from a Pan-scored `Shortlist`:
+///   - Warm-start (`!has_model`): balanced `"explore"` slates from `random`.
+///   - Trained (`has_model`): 60% `gray-zone`, 20% `confirm` (`top`), 20% `explore` (`random`),
+///     deduplicated via MMR (`gamma = 0.4`) with cosine distance floor (`> 0.04`)
+///     inside every multi-image slate.
+pub fn sample_queue_from_shortlist(
+    shortlist: &Shortlist,
     judged_iris: &HashSet<String>,
     format: TrialFormat,
     limit: usize,
-    pan_store_filter: Option<&str>,
-    allowed_set: Option<&HashSet<String>>,
+    has_model: bool,
 ) -> Vec<QueueSlate> {
     let k = format.expected_candidates();
     let limit = limit.clamp(1, 100);
-    let (_dim, items, store_indices, rejected) = pool.snapshot_items();
-    if items.is_empty() {
+
+    // Deduplicate all candidates by image_iri and build a unified index table.
+    let mut items: Vec<ShortlistCandidate> = Vec::new();
+    let mut iri_to_idx: HashMap<String, usize> = HashMap::new();
+    let mut push_item = |c: &ShortlistCandidate| -> usize {
+        if let Some(&idx) = iri_to_idx.get(&c.image_iri) {
+            return idx;
+        }
+        let idx = items.len();
+        iri_to_idx.insert(c.image_iri.clone(), idx);
+        items.push(c.clone());
+        idx
+    };
+
+    let mut gray_pool: Vec<(usize, f64)> = Vec::new();
+    for c in &shortlist.gray_zone {
+        let idx = push_item(c);
+        if !judged_iris.contains(&c.image_iri) {
+            gray_pool.push((idx, c.uncertainty));
+        }
+    }
+
+    let mut confirm_pool: Vec<(usize, f64)> = Vec::new();
+    for c in &shortlist.top {
+        let idx = push_item(c);
+        if !judged_iris.contains(&c.image_iri) {
+            confirm_pool.push((idx, c.mean));
+        }
+    }
+
+    let mut explore_pool: Vec<usize> = Vec::new();
+    for c in &shortlist.random {
+        let idx = push_item(c);
+        if !judged_iris.contains(&c.image_iri) {
+            explore_pool.push(idx);
+        }
+    }
+
+    if items.len() < k {
         return Vec::new();
     }
 
-    let mut eligible: Vec<usize> = match pan_store_filter {
-        Some(slug) => store_indices.get(slug).cloned().unwrap_or_default(),
-        None => (0..items.len()).collect(),
-    };
-    eligible.retain(|&idx| !rejected.contains(&items[idx].image_iri));
-    if let Some(set_iris) = allowed_set {
-        eligible.retain(|&idx| set_iris.contains(&items[idx].image_iri));
-    }
-    if eligible.len() < k {
-        return Vec::new();
+    // Fallback pool if all random items were judged.
+    if explore_pool.len() < k {
+        explore_pool = (0..items.len()).collect();
     }
 
     let mut rng = rand::thread_rng();
-    let has_model = judged_iris.len() >= 5 && scores.len() >= 10;
-
-    // Candidate sub-sample cap for O(1) sub-10ms queue assembly even at 250k+ images.
-    let working_cap = 4096usize;
-    let working: Vec<usize> = if eligible.len() > working_cap {
-        eligible.choose_multiple(&mut rng, working_cap).copied().collect()
-    } else {
-        eligible
-    };
+    gray_pool.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    confirm_pool.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    explore_pool.shuffle(&mut rng);
 
     let n_gray = if has_model { (limit * 60 + 50) / 100 } else { 0 };
     let n_confirm = if has_model { (limit * 20 + 50) / 100 } else { 0 };
     let n_explore = limit.saturating_sub(n_gray + n_confirm);
-
-    let mut gray_pool: Vec<(usize, f64)> = Vec::new();
-    let mut confirm_pool: Vec<(usize, f64)> = Vec::new();
-    let mut explore_pool: Vec<usize> = Vec::new();
-
-    for &idx in &working {
-        let iri = &items[idx].image_iri;
-        let is_judged = judged_iris.contains(iri);
-        if let Some(sc) = scores.get(iri) {
-            if !is_judged && sc.global_score >= 0.38 && sc.global_score <= 0.62 {
-                gray_pool.push((idx, sc.uncertainty));
-            } else if !is_judged && sc.global_score > 0.80 {
-                confirm_pool.push((idx, sc.global_score));
-            }
-        }
-        if !is_judged {
-            explore_pool.push(idx);
-        }
-    }
-    if explore_pool.len() < k {
-        explore_pool = working.clone();
-    }
-
-    gray_pool.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-    confirm_pool.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-    explore_pool.shuffle(&mut rng);
 
     let mut used_in_batch: HashSet<usize> = HashSet::new();
     let mut selected_anchor_vecs: Vec<Vec<f32>> = Vec::new();
@@ -391,14 +387,16 @@ pub fn sample_queue(
             if used.contains(&idx) {
                 continue;
             }
-            let Some(v) = pool.get_vector(idx) else { continue };
+            let Some(v) = shortlist.vectors.get(&items[idx].image_iri) else {
+                continue;
+            };
             let max_sim = anchors
                 .iter()
-                .map(|a| dot(&v, a) as f64)
+                .map(|a| dot(v, a) as f64)
                 .fold(0.0_f64, f64::max);
             let mmr = base_score - MMR_GAMMA * max_sim;
             if best_anchor.as_ref().is_none_or(|b| mmr > b.2) {
-                best_anchor = Some((idx, v, mmr));
+                best_anchor = Some((idx, v.clone(), mmr));
             }
         }
 
@@ -409,8 +407,8 @@ pub fn sample_queue(
             anchors.push(v);
         }
 
-        // Fill remaining slots (1 for solo -> done; 2 for duel, 4 for quad) honoring
-        // cosine distance floor (> 0.04) so seed-twins aren't identical on screen.
+        // Fill remaining slots honoring cosine distance floor (> 0.04) so seed-twins
+        // are not identical on screen.
         let candidate_iter = primary_candidates
             .iter()
             .map(|&(i, _)| i)
@@ -423,39 +421,54 @@ pub fn sample_queue(
             if used.contains(&idx) || chosen_idxs.contains(&idx) {
                 continue;
             }
-            let Some(v) = pool.get_vector(idx) else { continue };
+            let Some(v) = shortlist.vectors.get(&items[idx].image_iri) else {
+                continue;
+            };
             let too_close = chosen_vecs
                 .iter()
-                .any(|existing| (1.0 - dot(&v, existing)) < MIN_COSINE_DISTANCE_IN_SLATE);
+                .any(|cv| (1.0 - dot(cv, v)) < MIN_COSINE_DISTANCE);
             if too_close {
                 continue;
             }
             used.insert(idx);
             chosen_idxs.push(idx);
-            chosen_vecs.push(v);
+            chosen_vecs.push(v.clone());
         }
 
-        if chosen_idxs.len() != k {
+        // Fallback if strict cosine floor ran dry.
+        if chosen_idxs.len() < k {
+            for idx in 0..items.len() {
+                if chosen_idxs.len() >= k {
+                    break;
+                }
+                if chosen_idxs.contains(&idx) {
+                    continue;
+                }
+                used.insert(idx);
+                chosen_idxs.push(idx);
+            }
+        }
+        if chosen_idxs.len() < k {
             return None;
         }
-        // Randomize display slot order to eliminate positional bias.
+
+        // Randomize slot order (left/middle/right) to eliminate position bias.
         chosen_idxs.shuffle(rng);
-        let candidates = chosen_idxs
+        let candidates: Vec<CandidateSlot> = chosen_idxs
             .into_iter()
             .enumerate()
             .map(|(slot_index, idx)| {
-                let iri = items[idx].image_iri.clone();
-                let prior_score = scores.get(&iri).map(|s| s.global_score);
+                let it = &items[idx];
                 CandidateSlot {
-                    image_id: iri,
+                    image_id: it.image_iri.clone(),
                     slot_index,
-                    prior_score,
+                    prior_score: Some(it.mean),
                 }
             })
             .collect();
+
         Some(QueueSlate {
             sampling_strategy: strategy,
-            stimulus_id: None,
             candidates,
         })
     };
@@ -484,117 +497,148 @@ pub fn sample_queue(
             slates.push(s);
         }
     }
-    let remaining = limit.saturating_sub(slates.len()).max(n_explore);
     let explore_ranked: Vec<(usize, f64)> = explore_pool.iter().map(|&i| (i, 0.5)).collect();
-    while slates.len() < limit && slates.len() < n_gray + n_confirm + remaining {
-        let Some(s) = build_slate(
+    for _ in 0..n_explore {
+        if let Some(s) = build_slate(
             SamplingStrategy::Explore,
             &explore_ranked,
             &explore_pool,
             &mut used_in_batch,
             &mut selected_anchor_vecs,
             &mut rng,
-        ) else {
-            break;
-        };
-        slates.push(s);
+        ) {
+            slates.push(s);
+        }
     }
 
     slates.shuffle(&mut rng);
     slates
 }
 
+fn dot(a: &[f32], b: &[f32]) -> f32 {
+    a.iter().zip(b.iter()).map(|(&x, &y)| x * y).sum()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::store::now;
+    use crate::vectors::l2_normalize_in_place;
 
     #[test]
-    fn probe_generalizes_to_unjudged_neighbors_and_samples_valid_quads() {
-        // Synthetic 8-d pool: cluster A (near +e0) is liked, cluster B (near -e0) is disliked.
-        let mut entries = Vec::new();
-        for i in 0..12 {
-            let sign = if i < 6 { 1.0_f32 } else { -1.0_f32 };
-            let mut v = vec![0.0_f32; 8];
-            v[0] = sign;
-            v[(i % 7) + 1] = 0.25 * (i as f32 + 1.0);
-            let store = if i % 2 == 0 {
-                "7r1pl3f0rc3/s3lk13"
-            } else {
-                "7r1pl3f0rc3/kira"
-            };
-            entries.push((
-                format!("https://repolex.ai/{store}/pan/Image/img-{i:02}"),
-                store.into(),
-                v,
-            ));
+    fn probe_generalizes_and_samples_quad_trio_solo_from_shortlist() {
+        let mut vectors: HashMap<String, Vec<f32>> = HashMap::new();
+        let mut iris_a = Vec::new();
+        let mut iris_b = Vec::new();
+        for i in 0..10 {
+            let iri = format!("https://repolex.ai/7r1pl3f0rc3/s3lk13/pan/Image/a{i}");
+            let mut v = vec![1.0, 0.05 * i as f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+            l2_normalize_in_place(&mut v);
+            vectors.insert(iri.clone(), v);
+            iris_a.push(iri);
         }
-        let pool = VectorPool::from_synthetic(entries);
+        for i in 0..10 {
+            let iri = format!("https://repolex.ai/7r1pl3f0rc3/s3lk13/pan/Image/b{i}");
+            let mut v = vec![0.0, 0.0, 1.0, 0.05 * i as f32, 0.0, 0.0, 0.0, 0.0];
+            l2_normalize_in_place(&mut v);
+            vectors.insert(iri.clone(), v);
+            iris_b.push(iri);
+        }
 
-        // Judge only 4 images (2 liked in A, 2 disliked in B), leave the other 8 unjudged.
-        let (_, items, _, _) = pool.snapshot_items();
+        let ts = now();
         let mut trials = Vec::new();
-        for &(idx, liked) in &[(0usize, true), (1, true), (6, false), (7, false)] {
-            let iri = items[idx].image_iri.clone();
+        for i in 0..5 {
             trials.push(TrialRecord {
-                id: format!("t-{idx}"),
+                id: format!("t-like-{i}"),
                 axis_id: "punctum".into(),
-                run_id: Some("run-1".into()),
+                run_id: None,
                 stimulus_id: None,
                 author: "goodlux".into(),
                 trial_format: TrialFormat::Solo,
-                trial_outcome: if liked {
-                    TrialOutcome::Liked
-                } else {
-                    TrialOutcome::Disliked
-                },
+                trial_outcome: TrialOutcome::Liked,
                 candidates: vec![CandidateSlot {
-                    image_id: iri.clone(),
+                    image_id: iris_a[i].clone(),
                     slot_index: 0,
-                    prior_score: Some(0.5),
+                    prior_score: None,
                 }],
-                winner_id: liked.then_some(iri),
+                winner_id: None,
                 sampling_strategy: Some(SamplingStrategy::Explore),
-                decision_milliseconds: Some(900),
+                decision_milliseconds: Some(800),
                 is_afk: false,
-                created_date: now(),
+                created_date: ts,
+            });
+            trials.push(TrialRecord {
+                id: format!("t-dislike-{i}"),
+                axis_id: "punctum".into(),
+                run_id: None,
+                stimulus_id: None,
+                author: "goodlux".into(),
+                trial_format: TrialFormat::Solo,
+                trial_outcome: TrialOutcome::Disliked,
+                candidates: vec![CandidateSlot {
+                    image_id: iris_b[i].clone(),
+                    slot_index: 0,
+                    prior_score: None,
+                }],
+                winner_id: None,
+                sampling_strategy: Some(SamplingStrategy::Explore),
+                decision_milliseconds: Some(800),
+                is_afk: false,
+                created_date: ts,
             });
         }
 
-        let probe = TrainedProbe::fit(&trials, &pool, now()).expect("fit probe");
-        let scores = probe.score_pool(&pool);
+        let probe = TrainedProbe::fit_from_vectors(8, &vectors, &trials, ts).expect("probe fits");
+        let scores = probe.score_vectors(&vectors);
 
-        // Unjudged neighbor in cluster A (img-02) must outscore unjudged image in cluster B (img-08).
-        let score_unjudged_a = scores[&items[2].image_iri].global_score;
-        let score_unjudged_b = scores[&items[8].image_iri].global_score;
+        let score_unjudged_a = scores[&iris_a[8]].global_score;
+        let score_unjudged_b = scores[&iris_b[8]].global_score;
         assert!(
             score_unjudged_a > score_unjudged_b + 0.15,
             "expected generalization: A={score_unjudged_a:.3} vs B={score_unjudged_b:.3}"
         );
 
+        let mut shortlist = Shortlist {
+            vectors: vectors.clone(),
+            ..Default::default()
+        };
+        for (iri, sc) in &scores {
+            let cand = ShortlistCandidate {
+                image_iri: iri.clone(),
+                mean: sc.global_score,
+                std: 0.05,
+                percentile: sc.store_percentile,
+                uncertainty: sc.uncertainty,
+            };
+            shortlist.random.push(cand.clone());
+            if sc.global_score > 0.6 {
+                shortlist.top.push(cand);
+            } else {
+                shortlist.gray_zone.push(cand);
+            }
+        }
+
         let judged: HashSet<String> = trials
             .iter()
             .map(|t| t.candidates[0].image_id.clone())
             .collect();
-        let quads = sample_queue(&pool, &scores, &judged, TrialFormat::Quad, 2, None, None);
+
+        let quads = sample_queue_from_shortlist(&shortlist, &judged, TrialFormat::Quad, 2, true);
         assert_eq!(quads.len(), 2);
         for q in &quads {
             assert_eq!(q.candidates.len(), 4);
         }
 
-        let trios = sample_queue(&pool, &scores, &judged, TrialFormat::Trio, 2, None, None);
+        let trios = sample_queue_from_shortlist(&shortlist, &judged, TrialFormat::Trio, 2, true);
         assert_eq!(trios.len(), 2);
         for t in &trios {
             assert_eq!(t.candidates.len(), 3);
         }
 
-        // Marking an image rejected immediately excludes it from future slates.
-        let banned = items[2].image_iri.clone();
-        pool.mark_rejected(&banned);
-        let solos = sample_queue(&pool, &scores, &HashSet::new(), TrialFormat::Solo, 20, None, None);
-        assert!(
-            solos.iter().all(|s| s.candidates[0].image_id != banned),
-            "rejected image must never appear in sampled queue"
-        );
+        let solos = sample_queue_from_shortlist(&shortlist, &HashSet::new(), TrialFormat::Solo, 5, true);
+        assert_eq!(solos.len(), 5);
+        for s in &solos {
+            assert_eq!(s.candidates.len(), 1);
+        }
     }
 }

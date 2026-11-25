@@ -4,7 +4,7 @@
 //! `.punctum/_ignore/` Oxigraph + `.nq` ledger, mmaps all Pan stores'
 //! `qwen3-vl-embedding-2b` `usearch` indexes read-only, and serves `:7406`.
 
-use punctum::vectors::{discover_pan_stores_from_config, PanStoreDir, VectorPool, DEFAULT_INDEX_NAME};
+use punctum::vectors::{discover_pan_stores_from_config, PanClient, PanStoreDir, DEFAULT_INDEX_NAME};
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -70,29 +70,27 @@ async fn run() -> anyhow::Result<()> {
         anyhow::bail!("no store opened from Syrinx or ~/.config/pan/config.yml");
     }
 
-    // Stream Pan's `qwen3-vl-embedding-2b` vectors via `GET /pan/{org}/{store}/embeddings?format=f16`
-    // plus full `pan:isRejected` exclusion set in the background so `:7406` answers immediately
-    // and never touches `.pan/_ignore/hnsw/` files directly.
-    let pool = Arc::new(VectorPool::new(DEFAULT_INDEX_NAME));
+    // Zero local vector matrix: all vectors live in `pand` and are accessed on demand
+    // via `POST /pan/{org}/{store}/vectors` and `POST /pan/{org}/{store}/score`.
+    let pan = Arc::new(PanClient::new(&cfg.pan_url, DEFAULT_INDEX_NAME));
     {
-        let pool_bg = Arc::clone(&pool);
+        let pan_bg = Arc::clone(&pan);
         let stores_bg = stores.clone();
-        let pan_url_bg = cfg.pan_url.clone();
         std::thread::spawn(move || {
             let start = std::time::Instant::now();
-            let summary = pool_bg.refresh_if_stale(&pan_url_bg, 0);
+            let pan_stores = pan_bg.refresh_stores(0);
+            let total: usize = pan_stores.iter().map(|s| s.count).sum();
             eprintln!(
-                "punctumd: synced {} {} vectors across {} Pan store(s) ({} pan:isRejected excluded) via pand HTTP in {:.2}s",
-                pool_bg.len(),
+                "punctumd: connected to pand ({} {} vectors across {} Pan store(s), zero local vector copy) in {:.2}s",
+                total,
                 DEFAULT_INDEX_NAME,
-                pool_bg.pan_store_count(),
-                summary.rejected_count,
+                pan_stores.len(),
                 start.elapsed().as_secs_f64()
             );
             for st in &stores_bg {
                 let count = st.trials_log.read().map(|l| l.len()).unwrap_or(0);
                 if count >= 3 {
-                    if let Err(e) = st.retrain_from_pool(&pool_bg) {
+                    if let Err(e) = st.retrain_via_pan(&pan_bg) {
                         eprintln!("punctumd: startup retrain for {} failed: {e:#}", st.store_slug());
                     }
                 }
@@ -112,7 +110,7 @@ async fn run() -> anyhow::Result<()> {
 
     let app = Arc::new(punctum::http::App {
         stores,
-        pool,
+        pan,
         index,
         keyring,
         started: punctum::store::now(),

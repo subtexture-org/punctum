@@ -55,6 +55,7 @@ pub struct PunctumStore {
     pub landscape_graph: NamedNode,
     pub scores: Arc<RwLock<HashMap<String, ImageScore>>>,
     pub trials_log: Arc<RwLock<Vec<TrialRecord>>>,
+    pub probe: Arc<RwLock<Option<crate::probe::TrainedProbe>>>,
 }
 
 impl PunctumStore {
@@ -167,6 +168,7 @@ impl PunctumStore {
             landscape_graph,
             scores: Arc::new(RwLock::new(loaded_scores)),
             trials_log: Arc::new(RwLock::new(loaded_trials)),
+            probe: Arc::new(RwLock::new(None)),
         })
     }
 
@@ -390,18 +392,83 @@ impl PunctumStore {
         self.scores.read().map(|m| m.clone()).unwrap_or_default()
     }
 
-    /// Fit the generalizing 5-head ensemble probe over `trials_log` and rescore
-    /// every image in `pool`, atomically updating `self.scores` and `models/scores.json`.
-    pub fn retrain_from_pool(&self, pool: &crate::vectors::VectorPool) -> anyhow::Result<bool> {
+    /// Fit the generalizing 5-head ensemble probe over `trials_log` by fetching ONLY
+    /// the vectors of images appearing in `trials_log` from `pand` (`POST /vectors`),
+    /// then score every populated Pan store in-place via `POST /score` with
+    /// `include_all_scores: true` so `SERVICE punctum:score` stays sub-millisecond
+    /// without `punctumd` holding any local vector matrix.
+    pub fn retrain_via_pan(&self, pan: &crate::vectors::PanClient) -> anyhow::Result<bool> {
         let trials = self
             .trials_log
             .read()
             .map(|l| l.clone())
             .unwrap_or_default();
-        let Some(probe) = crate::probe::TrainedProbe::fit(&trials, pool, now()) else {
+        if trials.len() < 3 {
+            return Ok(false);
+        }
+
+        let mut trial_iris: Vec<String> = Vec::new();
+        for t in &trials {
+            for c in &t.candidates {
+                trial_iris.push(c.image_id.clone());
+            }
+        }
+        let vectors = pan.fetch_vectors_by_iris(&trial_iris);
+        let dim = vectors
+            .values()
+            .next()
+            .map(|v| v.len())
+            .unwrap_or_else(|| pan.dim());
+
+        let Some(probe) = crate::probe::TrainedProbe::fit_from_vectors(dim, &vectors, &trials, now()) else {
             return Ok(false);
         };
-        let new_scores = probe.score_pool(pool);
+        let (heads, bias) = probe.heads_and_bias();
+        if let Ok(mut guard) = self.probe.write() {
+            *guard = Some(probe);
+        }
+
+        let pan_stores = pan.refresh_stores(15);
+        let mut new_scores: HashMap<String, ImageScore> = HashMap::new();
+
+        for st in &pan_stores {
+            if st.dim != dim {
+                continue;
+            }
+            let req = crate::vectors::PanScoreRequest {
+                indexes: vec![crate::vectors::PanIndexHeads {
+                    index: pan.index_name().to_string(),
+                    heads: heads.clone(),
+                }],
+                bias: bias.clone(),
+                exclude_rejected: true,
+                exclude_ids: Vec::new(),
+                where_clause: None,
+                slices: Some(crate::vectors::PanScoreSlices {
+                    top: 0,
+                    gray_zone: 0,
+                    random: 0,
+                }),
+                include_all_scores: true,
+            };
+            let Ok(resp) = pan.score_store(&st.org, &st.store, &req) else {
+                continue;
+            };
+            if let Some(all_rows) = resp.all {
+                for row in all_rows {
+                    let iri = crate::vectors::canonical_image_iri(&st.org, &st.store, &row.id);
+                    new_scores.insert(
+                        iri,
+                        ImageScore {
+                            global_score: row.mean,
+                            store_percentile: row.percentile,
+                            uncertainty: crate::probe::uncertainty_from_mean_std(row.mean, row.std),
+                        },
+                    );
+                }
+            }
+        }
+
         if new_scores.is_empty() {
             return Ok(false);
         }
@@ -415,6 +482,152 @@ impl PunctumStore {
         let snapshot_json = serde_json::to_vec(&new_scores)?;
         fs::write(self.data_dir.join("models/scores.json"), snapshot_json)?;
         Ok(true)
+    }
+
+    /// Build a live, fresh active-learning queue directly from `pand` `POST /score`
+    /// + `POST /vectors` over only the ~256-item shortlist.
+    /// Guarantees new renders, external `subtexture-ui` rejects, and un-rejects
+    /// are reflected immediately on the very next `/queue` call.
+    pub fn build_queue_via_pan(
+        &self,
+        pan: &crate::vectors::PanClient,
+        format: TrialFormat,
+        limit: usize,
+        pan_store_filter: Option<&str>,
+        set_id: Option<&str>,
+    ) -> Vec<crate::probe::QueueSlate> {
+        let all_stores = pan.refresh_stores(15);
+        if all_stores.is_empty() {
+            return Vec::new();
+        }
+
+        // Narrow target stores by explicit `panStore` or inferred from `setId` IRI.
+        let inferred_store: Option<String> = pan_store_filter.map(String::from).or_else(|| {
+            let sid = set_id?;
+            let rest = sid.strip_prefix("https://repolex.ai/")?;
+            let mut parts = rest.split('/');
+            let org = parts.next()?;
+            let st = parts.next()?;
+            Some(format!("{org}/{st}"))
+        });
+
+        let target_stores: Vec<crate::vectors::PanStoreMeta> = match inferred_store.as_deref() {
+            Some(slug) => all_stores.into_iter().filter(|s| s.slug == slug).collect(),
+            None => all_stores,
+        };
+        if target_stores.is_empty() {
+            return Vec::new();
+        }
+
+        let judged = self.judged_iris();
+        let probe_opt = self.probe.read().ok().and_then(|g| g.clone());
+        let has_model = probe_opt.is_some() && judged.len() >= 5;
+
+        let dim = probe_opt
+            .as_ref()
+            .map(|p| p.dim())
+            .unwrap_or_else(|| target_stores[0].dim);
+        let (heads, bias) = match &probe_opt {
+            Some(p) => p.heads_and_bias(),
+            None => (vec![vec![0.0_f32; dim]], vec![0.0_f32]),
+        };
+
+        // Partition already-judged bare media IDs per store so `pand` excludes them natively.
+        let mut judged_by_store: HashMap<String, Vec<String>> = HashMap::new();
+        for iri in &judged {
+            if let Some((org, st, bare_id)) = crate::vectors::parse_pan_image_iri(iri) {
+                judged_by_store
+                    .entry(format!("{org}/{st}"))
+                    .or_default()
+                    .push(bare_id);
+            }
+        }
+
+        let multi = target_stores.len() > 1;
+        let slices = if has_model {
+            if multi {
+                crate::vectors::PanScoreSlices {
+                    top: 24,
+                    gray_zone: 48,
+                    random: 24,
+                }
+            } else {
+                crate::vectors::PanScoreSlices {
+                    top: 64,
+                    gray_zone: 128,
+                    random: 64,
+                }
+            }
+        } else if multi {
+            crate::vectors::PanScoreSlices {
+                top: 0,
+                gray_zone: 0,
+                random: 48,
+            }
+        } else {
+            crate::vectors::PanScoreSlices {
+                top: 0,
+                gray_zone: 0,
+                random: 256,
+            }
+        };
+
+        let mut shortlist = crate::probe::Shortlist::default();
+        let mut shortlist_iris: Vec<String> = Vec::new();
+
+        for st in &target_stores {
+            if st.dim != dim {
+                continue;
+            }
+            let exclude_ids = judged_by_store.remove(&st.slug).unwrap_or_default();
+            let req = crate::vectors::PanScoreRequest {
+                indexes: vec![crate::vectors::PanIndexHeads {
+                    index: pan.index_name().to_string(),
+                    heads: heads.clone(),
+                }],
+                bias: bias.clone(),
+                exclude_rejected: true,
+                exclude_ids,
+                where_clause: set_id.map(|sid| crate::vectors::PanScoreWhere {
+                    set_id: Some(sid.to_string()),
+                }),
+                slices: Some(crate::vectors::PanScoreSlices {
+                    top: slices.top,
+                    gray_zone: slices.gray_zone,
+                    random: slices.random,
+                }),
+                include_all_scores: false,
+            };
+            let Ok(resp) = pan.score_store(&st.org, &st.store, &req) else {
+                continue;
+            };
+            let map_row = |row: crate::vectors::PanScoreRow, iris_out: &mut Vec<String>| {
+                let iri = crate::vectors::canonical_image_iri(&st.org, &st.store, &row.id);
+                iris_out.push(iri.clone());
+                crate::probe::ShortlistCandidate {
+                    image_iri: iri,
+                    mean: row.mean,
+                    std: row.std,
+                    percentile: row.percentile,
+                    uncertainty: crate::probe::uncertainty_from_mean_std(row.mean, row.std),
+                }
+            };
+            for row in resp.top {
+                shortlist.top.push(map_row(row, &mut shortlist_iris));
+            }
+            for row in resp.gray_zone {
+                shortlist.gray_zone.push(map_row(row, &mut shortlist_iris));
+            }
+            for row in resp.random {
+                shortlist.random.push(map_row(row, &mut shortlist_iris));
+            }
+        }
+
+        if shortlist_iris.is_empty() {
+            return Vec::new();
+        }
+        shortlist.vectors = pan.fetch_vectors_by_iris(&shortlist_iris);
+        crate::probe::sample_queue_from_shortlist(&shortlist, &judged, format, limit, has_model)
     }
 
     fn apply_online_score_step(

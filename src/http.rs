@@ -11,9 +11,9 @@
 use crate::model::{
     CandidateSlot, SamplingStrategy, TrialFormat, TrialOutcome, TrialRecord,
 };
-use crate::probe::{sample_queue, QueueResponse, QueueSlate};
+use crate::probe::{QueueResponse, QueueSlate};
 use crate::store::{new_id, now, PunctumStore, PUNCTUM_NS};
-use crate::vectors::VectorPool;
+use crate::vectors::PanClient;
 use axum::extract::{Path, Query, State};
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -24,12 +24,12 @@ use oxigraph::model::GraphName;
 use oxigraph::sparql::results::{QueryResultsFormat, QueryResultsSerializer};
 use oxigraph::sparql::QueryResults;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 pub struct App {
     pub stores: Vec<Arc<PunctumStore>>,
-    pub pool: Arc<VectorPool>,
+    pub pan: Arc<PanClient>,
     pub index: calamus::Index,
     pub keyring: tessera::Keyring,
     pub started: DateTime<FixedOffset>,
@@ -182,11 +182,11 @@ async fn health(State(app): State<Shared>) -> Response {
         "started": app.started.to_rfc3339(),
         "panUrl": app.pan_url,
         "vectorPool": {
-            "images": app.pool.len(),
-            "rejectedImages": app.pool.rejected_count(),
-            "dim": app.pool.dim(),
-            "matrixReady": app.pool.is_matrix_ready(),
-            "panStores": app.pool.pan_store_count(),
+            "mode": "pan-remote",
+            "images": app.pan.total_images(),
+            "dim": app.pan.dim(),
+            "matrixReady": app.pan.is_ready(),
+            "panStores": app.pan.pan_store_count(),
         },
         "stores": stores,
     }))
@@ -235,36 +235,19 @@ async fn get_queue(
         Ok(s) => s,
         Err(r) => return r,
     };
-    let pool = Arc::clone(&app.pool);
-    let pan_url = app.pan_url.clone();
+    let pan = Arc::clone(&app.pan);
     let pan_store = q.pan_store.clone();
     let set_id = q.set_id.clone();
     let format = q.format;
     let limit = q.limit;
 
     let res = tokio::task::spawn_blocking(move || -> QueueResponse {
-        // Lazy throttled freshness check against pand (~13 ms when unchanged;
-        // pulls ?since= delta vectors + full isRejected list when Pan changed).
-        let summary = pool.refresh_if_stale(&pan_url, 15);
-        if summary.vectors_added > 0 {
-            let count = ps.trials_log.read().map(|l| l.len()).unwrap_or(0);
-            if count >= 3 {
-                let _ = ps.retrain_from_pool(&pool);
-            }
-        }
-        let allowed_set = set_id
-            .as_deref()
-            .and_then(|sid| fetch_pan_set_members(&pan_url, pan_store.as_deref(), sid));
-        let scores = ps.snapshot_scores();
-        let judged = ps.judged_iris();
-        let slates = sample_queue(
-            &pool,
-            &scores,
-            &judged,
+        let slates = ps.build_queue_via_pan(
+            &pan,
             format,
             limit,
             pan_store.as_deref(),
-            allowed_set.as_ref(),
+            set_id.as_deref(),
         );
         QueueResponse { slates }
     })
@@ -274,46 +257,6 @@ async fn get_queue(
         Ok(resp) => Json(resp).into_response(),
         Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
-}
-
-fn fetch_pan_set_members(
-    pan_url: &str,
-    pan_store: Option<&str>,
-    set_id: &str,
-) -> Option<HashSet<String>> {
-    // Infer `org/store` from full set IRI `https://repolex.ai/{org}/{store}/pan/...` if not given.
-    let store_slug = pan_store.map(String::from).or_else(|| {
-        let rest = set_id.strip_prefix("https://repolex.ai/")?;
-        let mut parts = rest.split('/');
-        let org = parts.next()?;
-        let st = parts.next()?;
-        Some(format!("{org}/{st}"))
-    })?;
-    let clean_iri = set_id.trim().trim_start_matches('<').trim_end_matches('>');
-    let sparql = format!(
-        "PREFIX pan: <https://repolex.ai/ontology/pan/>
-         SELECT ?img WHERE {{ ?img pan:relatedToId <{clean_iri}> . }}"
-    );
-    let url = format!("{}/pan/{store_slug}/sparql", pan_url.trim_end_matches('/'));
-    let resp: serde_json::Value = reqwest::blocking::Client::new()
-        .post(&url)
-        .header("Content-Type", "application/sparql-query")
-        .body(sparql)
-        .timeout(std::time::Duration::from_secs(10))
-        .send()
-        .ok()?
-        .error_for_status()
-        .ok()?
-        .json()
-        .ok()?;
-    let bindings = resp.pointer("/results/bindings")?.as_array()?;
-    let mut set = HashSet::with_capacity(bindings.len());
-    for row in bindings {
-        if let Some(val) = row.pointer("/img/value").and_then(|v| v.as_str()) {
-            set.insert(val.to_string());
-        }
-    }
-    Some(set)
 }
 
 #[utoipa::path(get, path = "/punctum/stores", tag = "meta", responses((status = 200)))]
@@ -402,14 +345,14 @@ async fn post_trial(
     };
     let rec_clone = record.clone();
     let ps_for_write = Arc::clone(&ps);
-    let pool = Arc::clone(&app.pool);
+    let pan = Arc::clone(&app.pan);
     match tokio::task::spawn_blocking(move || ps_for_write.record_trial(&rec_clone)).await {
         Ok(Ok(_)) => {
             let count = ps.trials_log.read().map(|l| l.len()).unwrap_or(0);
-            if !pool.is_empty() && count >= 3 && (count <= 25 || count % 10 == 0) {
+            if count >= 3 && (count <= 25 || count % 10 == 0) {
                 let ps_bg = Arc::clone(&ps);
                 tokio::task::spawn_blocking(move || {
-                    if let Err(e) = ps_bg.retrain_from_pool(&pool) {
+                    if let Err(e) = ps_bg.retrain_via_pan(&pan) {
                         eprintln!("punctumd: background probe retrain error: {e:#}");
                     }
                 });
@@ -468,7 +411,7 @@ async fn post_reject(
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .map(String::from);
-    let pool = Arc::clone(&app.pool);
+    let pan = Arc::clone(&app.pan);
     let pan_url = app.pan_url.clone();
 
     let res = tokio::task::spawn_blocking(move || -> Result<RejectResponse, (StatusCode, String)> {
@@ -483,13 +426,7 @@ async fn post_reject(
             .filter(|s| !s.is_empty())
             .ok_or_else(|| (StatusCode::BAD_REQUEST, "empty imageId".to_string()))?;
 
-        // Resolve full canonical IRI if caller passed a bare media id or short path.
-        let full_iri = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
-            trimmed.to_string()
-        } else {
-            pool.resolve_media_id_to_iri(media_id)
-                .unwrap_or_else(|| trimmed.to_string())
-        };
+        let full_iri = trimmed.to_string();
 
         // 1. Write `pan:isRejected true` to `pand` (single source of truth).
         let pan_endpoint = format!("{}/pan/media/{media_id}/set", pan_url.trim_end_matches('/'));
@@ -515,28 +452,19 @@ async fn post_reject(
             ));
         }
 
-        // 2. Immediately evict from live pool and drop any taste score entry.
-        pool.mark_rejected(&full_iri);
+        // 2. Drop any taste score entry; `pand`'s live graph already excludes it on the next `/score`.
         if let Ok(mut scores) = ps.scores.write() {
             scores.remove(&full_iri);
         }
 
         // 3. Optionally build one clean replacement slate so the UI reshuffles immediately.
         let replacement_slate = req.format.and_then(|fmt| {
-            let allowed_set = req
-                .set_id
-                .as_deref()
-                .and_then(|sid| fetch_pan_set_members(&pan_url, req.pan_store.as_deref(), sid));
-            let scores = ps.snapshot_scores();
-            let judged = ps.judged_iris();
-            sample_queue(
-                &pool,
-                &scores,
-                &judged,
+            ps.build_queue_via_pan(
+                &pan,
                 fmt,
                 1,
                 req.pan_store.as_deref(),
-                allowed_set.as_ref(),
+                req.set_id.as_deref(),
             )
             .into_iter()
             .next()
