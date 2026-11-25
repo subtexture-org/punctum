@@ -47,6 +47,7 @@ punctum/
 | `GET /punctum/stores` | Registered `{org}/{store}` Punctum stores |
 | `GET /punctum/{org}/{store}/queue` | Active 60/20/20 + MMR slates (`format=solo\|duel\|quad`, `limit`, `panStore`, `setId`) |
 | `POST /punctum/{org}/{store}/trials` | Record an immutable `solo` (1-up), `duel` (2-up), or `quad` (4-up) trial |
+| `POST /punctum/{org}/{store}/reject` | Mark a broken render `pan:isRejected true` in `pand`, purge it from `/queue` without recording a taste trial, and return a fresh replacement slate |
 | `POST /punctum/{org}/{store}/advise` | Non-blocking pre-render prompt check with novelty protection |
 | `GET\|POST /punctum/{org}/{store}/sparql` | Read-only SPARQL (rewritten via `calamus`) + `SERVICE punctum:score` |
 | `GET /punctum/swagger-ui` | Live OpenAPI / Swagger documentation |

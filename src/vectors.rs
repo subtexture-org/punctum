@@ -8,7 +8,7 @@
 
 use half::f16;
 use serde::Deserialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
@@ -57,6 +57,9 @@ pub struct VectorPool {
     /// Optional contiguous L2-normalized `f16` matrix (`items.len() * dim`),
     /// populated asynchronously in the background for sub-150ms full-pool scoring.
     f16_matrix: RwLock<Option<Vec<f16>>>,
+    /// Pan image IRIs marked `pan:isRejected true` — excluded from `/queue` slates
+    /// and purged from taste probe training so broken renders never corrupt aesthetic scores.
+    rejected: RwLock<HashSet<String>>,
 }
 
 #[derive(Deserialize)]
@@ -210,6 +213,7 @@ impl VectorPool {
             store_indices,
             viewed,
             f16_matrix: RwLock::new(None),
+            rejected: RwLock::new(HashSet::new()),
         }
     }
 
@@ -246,7 +250,61 @@ impl VectorPool {
             store_indices,
             viewed: Vec::new(),
             f16_matrix: RwLock::new(Some(matrix)),
+            rejected: RwLock::new(HashSet::new()),
         }
+    }
+
+    pub fn is_rejected(&self, iri: &str) -> bool {
+        self.rejected
+            .read()
+            .ok()
+            .is_some_and(|set| set.contains(iri))
+    }
+
+    pub fn mark_rejected(&self, iri: &str) {
+        if let Ok(mut set) = self.rejected.write() {
+            set.insert(iri.to_string());
+        }
+    }
+
+    pub fn rejected_count(&self) -> usize {
+        self.rejected.read().map(|s| s.len()).unwrap_or(0)
+    }
+
+    /// Query `pand` SPARQL across every indexed Pan store for `pan:isRejected true`
+    /// and populate `self.rejected`. Fast (~100 ms total across all stores).
+    pub fn load_rejected_from_pan(&self, pan_url: &str) -> usize {
+        let client = reqwest::blocking::Client::new();
+        let base = pan_url.trim_end_matches('/');
+        let query = "PREFIX pan: <https://repolex.ai/ontology/pan/> SELECT ?img WHERE { ?img pan:isRejected true . }";
+        let mut total = 0usize;
+        for slug in self.store_indices.keys() {
+            let url = format!("{base}/pan/{slug}/sparql");
+            let Ok(resp) = client
+                .post(&url)
+                .header("Content-Type", "application/sparql-query")
+                .body(query)
+                .timeout(std::time::Duration::from_secs(10))
+                .send()
+            else {
+                continue;
+            };
+            let Ok(v) = resp.json::<serde_json::Value>() else {
+                continue;
+            };
+            if let Some(bindings) = v.pointer("/results/bindings").and_then(|b| b.as_array()) {
+                if let Ok(mut set) = self.rejected.write() {
+                    for row in bindings {
+                        if let Some(iri) = row.pointer("/img/value").and_then(|s| s.as_str()) {
+                            if set.insert(iri.to_string()) {
+                                total += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        total
     }
 
     pub fn len(&self) -> usize {

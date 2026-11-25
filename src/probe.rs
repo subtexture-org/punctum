@@ -75,6 +75,11 @@ impl TrainedProbe {
     ) -> Option<Self> {
         let mut examples = Vec::new();
         for t in trials {
+            // Purge any trial containing a rejected (broken/mutant) image so defects
+            // never corrupt the aesthetic taste boundary.
+            if t.candidates.iter().any(|c| pool.is_rejected(&c.image_id)) {
+                continue;
+            }
             let age_days = (now_dt - t.created_date).num_seconds().max(0) as f64 / 86_400.0;
             let weight = temporal_sample_weight(age_days, None, 21.0, 7.0, 0.0);
             if weight < 1e-4 {
@@ -315,6 +320,7 @@ pub fn sample_queue(
         Some(slug) => pool.store_indices.get(slug).cloned().unwrap_or_default(),
         None => (0..pool.len()).collect(),
     };
+    eligible.retain(|&idx| !pool.is_rejected(&pool.items[idx].image_iri));
     if let Some(set_iris) = allowed_set {
         eligible.retain(|&idx| set_iris.contains(&pool.items[idx].image_iri));
     }
@@ -572,5 +578,14 @@ mod tests {
         for q in &quads {
             assert_eq!(q.candidates.len(), 4);
         }
+
+        // Marking an image rejected immediately excludes it from future slates.
+        let banned = pool.items[2].image_iri.clone();
+        pool.mark_rejected(&banned);
+        let solos = sample_queue(&pool, &scores, &HashSet::new(), TrialFormat::Solo, 20, None, None);
+        assert!(
+            solos.iter().all(|s| s.candidates[0].image_id != banned),
+            "rejected image must never appear in sampled queue"
+        );
     }
 }

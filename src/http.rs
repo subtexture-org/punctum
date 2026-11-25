@@ -70,13 +70,15 @@ fn find_store(app: &App, (org, name): &(String, String)) -> Result<Arc<PunctumSt
         title = "punctumd",
         description = "Punctum — standalone non-verbal preference engine for Subtexture. Rapid 1-up/2-up/4-up choice trials, feature-space gray-zone discovery, cross-squaddie dual-baseline scoring (`globalScore` + `storePercentile`), and non-blocking forward prompt advice."
     ),
-    paths(health, whoami, list_stores, get_queue, post_trial, advise, sparql_get, sparql_post),
+    paths(health, whoami, list_stores, get_queue, post_trial, post_reject, advise, sparql_get, sparql_post),
     components(schemas(
         ErrorBody,
         QueueResponse,
         QueueSlate,
         NewTrial,
         TrialRecord,
+        RejectRequest,
+        RejectResponse,
         CandidateSlot,
         TrialFormat,
         TrialOutcome,
@@ -88,7 +90,7 @@ fn find_store(app: &App, (org, name): &(String, String)) -> Result<Arc<PunctumSt
     tags(
         (name = "meta", description = "Daemon health, caller identity, and store roster"),
         (name = "queue", description = "Active 60/20/20 + MMR trial slate queue"),
-        (name = "trials", description = "Record non-verbal preference trials"),
+        (name = "trials", description = "Record non-verbal preference trials and reject broken renders"),
         (name = "advise", description = "Non-blocking pre-render prompt advisory"),
         (name = "query", description = "SPARQL + SERVICE punctum:score over a store")
     )
@@ -103,6 +105,7 @@ pub fn router(app: Shared) -> Router {
         .route("/punctum/stores", get(list_stores))
         .route("/punctum/{org}/{store}/queue", get(get_queue))
         .route("/punctum/{org}/{store}/trials", post(post_trial))
+        .route("/punctum/{org}/{store}/reject", post(post_reject))
         .route("/punctum/{org}/{store}/advise", post(advise))
         .route("/punctum/{org}/{store}/sparql", get(sparql_get).post(sparql_post))
         .merge(
@@ -180,6 +183,7 @@ async fn health(State(app): State<Shared>) -> Response {
         "panUrl": app.pan_url,
         "vectorPool": {
             "images": app.pool.len(),
+            "rejectedImages": app.pool.rejected_count(),
             "dim": app.pool.dim,
             "matrixReady": app.pool.is_matrix_ready(),
             "panStores": app.pool.store_indices.len(),
@@ -404,6 +408,146 @@ async fn post_trial(
             (StatusCode::CREATED, Json(record)).into_response()
         }
         Ok(Err(e)) => error(StatusCode::BAD_REQUEST, e),
+        Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+#[derive(Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct RejectRequest {
+    /// Canonical Pan image IRI (`https://repolex.ai/.../pan/Image/{id}`) or media id.
+    pub image_id: String,
+    /// Optional active screen format (`solo` | `duel` | `quad`); when provided,
+    /// returns a fresh replacement slate immediately so the UI can discard & reshuffle.
+    #[serde(default)]
+    pub format: Option<TrialFormat>,
+    #[serde(default)]
+    pub pan_store: Option<String>,
+    #[serde(default)]
+    pub set_id: Option<String>,
+}
+
+#[derive(Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct RejectResponse {
+    pub image_id: String,
+    pub rejected_in_pan: bool,
+    pub trial_discarded: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub replacement_slate: Option<QueueSlate>,
+}
+
+#[utoipa::path(
+    post,
+    path = "/punctum/{org}/{store}/reject",
+    tag = "trials",
+    request_body = RejectRequest,
+    description = "Mark a broken/mutant image as pan:isRejected true in pand, immediately evict it from the live queue pool without recording a taste trial, and optionally return a fresh replacement slate.",
+    responses((status = 200, body = RejectResponse), (status = 400, body = ErrorBody), (status = 404, body = ErrorBody), (status = 502, body = ErrorBody))
+)]
+async fn post_reject(
+    State(app): State<Shared>,
+    Path(id): Path<(String, String)>,
+    headers: axum::http::HeaderMap,
+    Json(req): Json<RejectRequest>,
+) -> Response {
+    let ps = match find_store(&app, &id) {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    let auth_header = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .map(String::from);
+    let pool = Arc::clone(&app.pool);
+    let pan_url = app.pan_url.clone();
+
+    let res = tokio::task::spawn_blocking(move || -> Result<RejectResponse, (StatusCode, String)> {
+        let trimmed = req
+            .image_id
+            .trim()
+            .trim_start_matches('<')
+            .trim_end_matches('>');
+        let media_id = trimmed
+            .rsplit('/')
+            .next()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| (StatusCode::BAD_REQUEST, "empty imageId".to_string()))?;
+
+        // Resolve full canonical IRI if caller passed a bare media id or short path.
+        let full_iri = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+            trimmed.to_string()
+        } else {
+            pool.items
+                .iter()
+                .find(|it| it.media_id == media_id)
+                .map(|it| it.image_iri.clone())
+                .unwrap_or_else(|| trimmed.to_string())
+        };
+
+        // 1. Write `pan:isRejected true` to `pand` (single source of truth).
+        let pan_endpoint = format!("{}/pan/media/{media_id}/set", pan_url.trim_end_matches('/'));
+        let mut call = reqwest::blocking::Client::new()
+            .post(&pan_endpoint)
+            .json(&serde_json::json!({ "isRejected": true }))
+            .timeout(std::time::Duration::from_secs(10));
+        if let Some(auth) = auth_header {
+            call = call.header(header::AUTHORIZATION, auth);
+        }
+        let pan_resp = call.send().map_err(|e| {
+            (
+                StatusCode::BAD_GATEWAY,
+                format!("could not reach pand at {pan_endpoint}: {e}"),
+            )
+        })?;
+        if !pan_resp.status().is_success() {
+            let status = pan_resp.status();
+            let body = pan_resp.text().unwrap_or_default();
+            return Err((
+                StatusCode::BAD_GATEWAY,
+                format!("pand rejected set isRejected ({status}): {body}"),
+            ));
+        }
+
+        // 2. Immediately evict from live pool and drop any taste score entry.
+        pool.mark_rejected(&full_iri);
+        if let Ok(mut scores) = ps.scores.write() {
+            scores.remove(&full_iri);
+        }
+
+        // 3. Optionally build one clean replacement slate so the UI reshuffles immediately.
+        let replacement_slate = req.format.and_then(|fmt| {
+            let allowed_set = req
+                .set_id
+                .as_deref()
+                .and_then(|sid| fetch_pan_set_members(&pan_url, req.pan_store.as_deref(), sid));
+            let scores = ps.snapshot_scores();
+            let judged = ps.judged_iris();
+            sample_queue(
+                &pool,
+                &scores,
+                &judged,
+                fmt,
+                1,
+                req.pan_store.as_deref(),
+                allowed_set.as_ref(),
+            )
+            .into_iter()
+            .next()
+        });
+
+        Ok(RejectResponse {
+            image_id: full_iri,
+            rejected_in_pan: true,
+            trial_discarded: true,
+            replacement_slate,
+        })
+    })
+    .await;
+
+    match res {
+        Ok(Ok(resp)) => Json(resp).into_response(),
+        Ok(Err((code, msg))) => error(code, msg),
         Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
 }

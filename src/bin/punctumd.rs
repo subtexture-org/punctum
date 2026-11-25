@@ -73,11 +73,13 @@ async fn run() -> anyhow::Result<()> {
     // Open Pan's on-disk `qwen3-vl-embedding-2b` HNSW indexes read-only (`view`),
     // then hydrate the contiguous `f16` matrix in the background so `:7406` answers immediately.
     let pool = Arc::new(VectorPool::open(&pan_stores, DEFAULT_INDEX_NAME));
+    let rejected_loaded = pool.load_rejected_from_pan(&cfg.pan_url);
     eprintln!(
-        "punctumd: vector pool indexed {} images across {} Pan store(s) (dim={})",
+        "punctumd: vector pool indexed {} images across {} Pan store(s) (dim={}, {} pan:isRejected excluded)",
         pool.len(),
         pool.store_indices.len(),
-        pool.dim
+        pool.dim,
+        rejected_loaded
     );
     {
         let pool_bg = Arc::clone(&pool);
