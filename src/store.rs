@@ -864,8 +864,10 @@ impl ServiceHandler for ScoreServiceHandler {
 
         if let Some(map) = map_guard {
             let entries: Vec<(String, ImageScore)> = if let Some(iri) = fixed_subj {
-                let sc = map.get(&iri).copied().unwrap_or_default();
-                vec![(iri, sc)]
+                map.get(&iri)
+                    .copied()
+                    .map(|sc| vec![(iri, sc)])
+                    .unwrap_or_default()
             } else {
                 map.iter().map(|(k, &v)| (k.clone(), v)).collect()
             };
