@@ -454,6 +454,7 @@ impl PunctumStore {
             let Ok(resp) = pan.score_store(&st.org, &st.store, &req) else {
                 continue;
             };
+            pan.record_store_stats(&st.slug, resp.scored, resp.excluded);
             if let Some(all_rows) = resp.all {
                 for row in all_rows {
                     let iri = crate::vectors::canonical_image_iri(&st.org, &st.store, &row.id);
@@ -482,6 +483,52 @@ impl PunctumStore {
         let snapshot_json = serde_json::to_vec(&new_scores)?;
         fs::write(self.data_dir.join("models/scores.json"), snapshot_json)?;
         Ok(true)
+    }
+
+    fn refresh_single_store_scores(
+        &self,
+        pan: &crate::vectors::PanClient,
+        st: &crate::vectors::PanStoreMeta,
+        heads: &[Vec<f32>],
+        bias: &[f32],
+    ) {
+        let req = crate::vectors::PanScoreRequest {
+            indexes: vec![crate::vectors::PanIndexHeads {
+                index: pan.index_name().to_string(),
+                heads: heads.to_vec(),
+            }],
+            bias: bias.to_vec(),
+            exclude_rejected: true,
+            exclude_ids: Vec::new(),
+            where_clause: None,
+            slices: Some(crate::vectors::PanScoreSlices {
+                top: 0,
+                gray_zone: 0,
+                random: 0,
+            }),
+            include_all_scores: true,
+        };
+        let Ok(resp) = pan.score_store(&st.org, &st.store, &req) else {
+            return;
+        };
+        let Some(all_rows) = resp.all else {
+            return;
+        };
+        let prefix = format!("https://repolex.ai/{}/{}/pan/Image/", st.org, st.store);
+        if let Ok(mut guard) = self.scores.write() {
+            guard.retain(|k, _| !k.starts_with(&prefix));
+            for row in all_rows {
+                let iri = crate::vectors::canonical_image_iri(&st.org, &st.store, &row.id);
+                guard.insert(
+                    iri,
+                    ImageScore {
+                        global_score: row.mean,
+                        store_percentile: row.percentile,
+                        uncertainty: crate::probe::uncertainty_from_mean_std(row.mean, row.std),
+                    },
+                );
+            }
+        }
     }
 
     /// Build a live, fresh active-learning queue directly from `pand` `POST /score`
@@ -601,6 +648,15 @@ impl PunctumStore {
             let Ok(resp) = pan.score_store(&st.org, &st.store, &req) else {
                 continue;
             };
+            // If unfiltered store counts changed (new render, external reject, or un-reject),
+            // refresh this store's slice of `self.scores` so `SERVICE punctum:score` stays live.
+            if set_id.is_none() {
+                let curr = (resp.scored, resp.excluded);
+                if pan.last_store_stats(&st.slug) != Some(curr) {
+                    pan.record_store_stats(&st.slug, resp.scored, resp.excluded);
+                    self.refresh_single_store_scores(pan, st, &heads, &bias);
+                }
+            }
             let map_row = |row: crate::vectors::PanScoreRow, iris_out: &mut Vec<String>| {
                 let iri = crate::vectors::canonical_image_iri(&st.org, &st.store, &row.id);
                 iris_out.push(iri.clone());

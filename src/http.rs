@@ -187,6 +187,9 @@ async fn health(State(app): State<Shared>) -> Response {
             "dim": app.pan.dim(),
             "matrixReady": app.pan.is_ready(),
             "panStores": app.pan.pan_store_count(),
+            "storeStats": app.pan.all_store_stats().into_iter().map(|(slug, (scored, excluded))| {
+                (slug, serde_json::json!({ "scored": scored, "excluded": excluded }))
+            }).collect::<serde_json::Map<String, serde_json::Value>>(),
         },
         "stores": stores,
     }))

@@ -233,6 +233,8 @@ pub struct PanClient {
     index_name: String,
     client: reqwest::blocking::Client,
     stores_cache: RwLock<(Option<Instant>, Vec<PanStoreMeta>)>,
+    /// Last observed `(scored, excluded)` counts per `org/store` from unfiltered `POST /score`.
+    store_stats: RwLock<HashMap<String, (usize, usize)>>,
 }
 
 impl PanClient {
@@ -246,7 +248,25 @@ impl PanClient {
             index_name: index_name.into(),
             client,
             stores_cache: RwLock::new((None, Vec::new())),
+            store_stats: RwLock::new(HashMap::new()),
         }
+    }
+
+    pub fn last_store_stats(&self, slug: &str) -> Option<(usize, usize)> {
+        self.store_stats.read().ok()?.get(slug).copied()
+    }
+
+    pub fn record_store_stats(&self, slug: &str, scored: usize, excluded: usize) {
+        if let Ok(mut g) = self.store_stats.write() {
+            g.insert(slug.to_string(), (scored, excluded));
+        }
+    }
+
+    pub fn all_store_stats(&self) -> HashMap<String, (usize, usize)> {
+        self.store_stats
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default()
     }
 
     pub fn index_name(&self) -> &str {
