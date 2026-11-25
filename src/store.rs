@@ -20,7 +20,7 @@ use oxiri::Iri;
 use rand::Rng;
 use spargebra::algebra::GraphPattern;
 use spargebra::term::{NamedNodePattern, TermPattern, TriplePattern};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -54,6 +54,7 @@ pub struct PunctumStore {
     pub trials_graph: NamedNode,
     pub landscape_graph: NamedNode,
     pub scores: Arc<RwLock<HashMap<String, ImageScore>>>,
+    pub trials_log: Arc<RwLock<Vec<TrialRecord>>>,
 }
 
 impl PunctumStore {
@@ -143,6 +144,18 @@ impl PunctumStore {
             HashMap::new()
         };
 
+        let trials_jsonl = trials_dir.join("trials.jsonl");
+        let mut loaded_trials = Vec::new();
+        if trials_jsonl.exists() {
+            if let Ok(raw) = fs::read_to_string(&trials_jsonl) {
+                for line in raw.lines() {
+                    if let Ok(rec) = serde_json::from_str::<TrialRecord>(line) {
+                        loaded_trials.push(rec);
+                    }
+                }
+            }
+        }
+
         Ok(Self {
             org,
             name,
@@ -153,6 +166,7 @@ impl PunctumStore {
             trials_graph,
             landscape_graph,
             scores: Arc::new(RwLock::new(loaded_scores)),
+            trials_log: Arc::new(RwLock::new(loaded_trials)),
         })
     }
 
@@ -331,6 +345,19 @@ impl PunctumStore {
         let mut f = OpenOptions::new().create(true).append(true).open(day_file)?;
         f.write_all(&serialized)?;
 
+        // 1b. Append canonical JSONL line for fast probe retraining across restarts.
+        let mut normalized = trial.clone();
+        for (c, iri) in normalized.candidates.iter_mut().zip(candidate_iris.iter()) {
+            c.image_id = iri.clone();
+        }
+        normalized.winner_id = resolved_winner.clone();
+        let jsonl_path = self.data_dir.join("trials/trials.jsonl");
+        let mut jf = OpenOptions::new().create(true).append(true).open(jsonl_path)?;
+        writeln!(jf, "{}", serde_json::to_string(&normalized)?)?;
+        if let Ok(mut log) = self.trials_log.write() {
+            log.push(normalized);
+        }
+
         // 2. Insert into Oxigraph.
         for q in &quads {
             self.store.insert(q)?;
@@ -345,6 +372,49 @@ impl PunctumStore {
         )?;
 
         Ok(trial_node)
+    }
+
+    pub fn judged_iris(&self) -> HashSet<String> {
+        let mut out = HashSet::new();
+        if let Ok(log) = self.trials_log.read() {
+            for t in log.iter() {
+                for c in &t.candidates {
+                    out.insert(c.image_id.clone());
+                }
+            }
+        }
+        out
+    }
+
+    pub fn snapshot_scores(&self) -> HashMap<String, ImageScore> {
+        self.scores.read().map(|m| m.clone()).unwrap_or_default()
+    }
+
+    /// Fit the generalizing 5-head ensemble probe over `trials_log` and rescore
+    /// every image in `pool`, atomically updating `self.scores` and `models/scores.json`.
+    pub fn retrain_from_pool(&self, pool: &crate::vectors::VectorPool) -> anyhow::Result<bool> {
+        let trials = self
+            .trials_log
+            .read()
+            .map(|l| l.clone())
+            .unwrap_or_default();
+        let Some(probe) = crate::probe::TrainedProbe::fit(&trials, pool, now()) else {
+            return Ok(false);
+        };
+        let new_scores = probe.score_pool(pool);
+        if new_scores.is_empty() {
+            return Ok(false);
+        }
+        {
+            let mut guard = self
+                .scores
+                .write()
+                .map_err(|_| anyhow::anyhow!("score lock poisoned"))?;
+            *guard = new_scores.clone();
+        }
+        let snapshot_json = serde_json::to_vec(&new_scores)?;
+        fs::write(self.data_dir.join("models/scores.json"), snapshot_json)?;
+        Ok(true)
     }
 
     fn apply_online_score_step(

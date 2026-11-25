@@ -8,7 +8,9 @@ use std::path::PathBuf;
 pub mod config;
 pub mod http;
 pub mod model;
+pub mod probe;
 pub mod store;
+pub mod vectors;
 
 /// Punctum's own ontology, compiled in.
 pub const PUNCTUM_TTL: &str = include_str!("../ontology/punctum.ttl");

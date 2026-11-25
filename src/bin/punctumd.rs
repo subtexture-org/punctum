@@ -1,7 +1,11 @@
 //! `punctumd` — the Punctum daemon (port `7406`).
-//! Discovers squad folders from Syrinx `GET /squad` (matching `horaed` and `raveld`),
-//! opens each soul's `.punctum/_ignore/` store, and serves the Subtexture HTTP surface.
+//! Discovers stores from Syrinx `GET /squad` unioned with `~/.config/pan/config.yml`
+//! (ensuring `7r1pl3f0rc3/goodlux` is always mounted), opens each store's
+//! `.punctum/_ignore/` Oxigraph + `.nq` ledger, mmaps all Pan stores'
+//! `qwen3-vl-embedding-2b` `usearch` indexes read-only, and serves `:7406`.
 
+use punctum::vectors::{discover_pan_stores_from_config, PanStoreDir, VectorPool, DEFAULT_INDEX_NAME};
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -23,16 +27,72 @@ async fn run() -> anyhow::Result<()> {
         std::process::id()
     );
 
-    let entries = squad_entries(&cfg.syrinx_url).await?;
+    let mut seen_slugs: HashSet<String> = HashSet::new();
+    let mut all_dirs: Vec<PanStoreDir> = Vec::new();
+
+    if let Ok(squad) = squad_entries(&cfg.syrinx_url).await {
+        for (org, name, folder) in squad {
+            let slug = format!("{org}/{name}");
+            if seen_slugs.insert(slug) {
+                all_dirs.push(PanStoreDir {
+                    org,
+                    store: name,
+                    root: folder,
+                });
+            }
+        }
+    } else {
+        eprintln!("punctumd: Syrinx squad list unavailable at {}; falling back to pan config", cfg.syrinx_url);
+    }
+
+    let pan_stores = discover_pan_stores_from_config();
+    for ps in &pan_stores {
+        if ps.org == "default" {
+            continue;
+        }
+        if seen_slugs.insert(ps.slug()) {
+            all_dirs.push(ps.clone());
+        }
+    }
+
     let mut stores = Vec::new();
-    for (org, name, folder) in entries {
-        match punctum::store::PunctumStore::open(&org, &name, &folder) {
+    for dir in &all_dirs {
+        match punctum::store::PunctumStore::open(&dir.org, &dir.store, &dir.root) {
             Ok(s) => stores.push(Arc::new(s)),
-            Err(e) => eprintln!("punctumd: {org}/{name} ({}) not opened: {e:#}", folder.display()),
+            Err(e) => eprintln!(
+                "punctumd: {} ({}) not opened: {e:#}",
+                dir.slug(),
+                dir.root.display()
+            ),
         }
     }
     if stores.is_empty() {
-        anyhow::bail!("no store opened from Syrinx squad list at {}", cfg.syrinx_url);
+        anyhow::bail!("no store opened from Syrinx or ~/.config/pan/config.yml");
+    }
+
+    // Open Pan's on-disk `qwen3-vl-embedding-2b` HNSW indexes read-only (`view`),
+    // then hydrate the contiguous `f16` matrix in the background so `:7406` answers immediately.
+    let pool = Arc::new(VectorPool::open(&pan_stores, DEFAULT_INDEX_NAME));
+    eprintln!(
+        "punctumd: vector pool indexed {} images across {} Pan store(s) (dim={})",
+        pool.len(),
+        pool.store_indices.len(),
+        pool.dim
+    );
+    {
+        let pool_bg = Arc::clone(&pool);
+        let stores_bg = stores.clone();
+        std::thread::spawn(move || {
+            pool_bg.hydrate_f16_matrix();
+            for st in &stores_bg {
+                let count = st.trials_log.read().map(|l| l.len()).unwrap_or(0);
+                if count >= 3 {
+                    if let Err(e) = st.retrain_from_pool(&pool_bg) {
+                        eprintln!("punctumd: startup retrain for {} failed: {e:#}", st.store_slug());
+                    }
+                }
+            }
+        });
     }
 
     let keyring = match cfg.identity.as_str() {
@@ -47,6 +107,7 @@ async fn run() -> anyhow::Result<()> {
 
     let app = Arc::new(punctum::http::App {
         stores,
+        pool,
         index,
         keyring,
         started: punctum::store::now(),
@@ -73,7 +134,7 @@ async fn squad_entries(syrinx: &str) -> anyhow::Result<Vec<(String, String, Path
     let v: serde_json::Value = tokio::task::spawn_blocking(move || -> anyhow::Result<serde_json::Value> {
         let resp = reqwest::blocking::Client::new()
             .get(&url)
-            .timeout(std::time::Duration::from_secs(10))
+            .timeout(std::time::Duration::from_secs(5))
             .send()?
             .error_for_status()?
             .json()?;
@@ -89,7 +150,8 @@ async fn squad_entries(syrinx: &str) -> anyhow::Result<Vec<(String, String, Path
         let Some(folder_str) = item.get("folder").and_then(|f| f.as_str()) else { continue };
         let folder = PathBuf::from(folder_str);
         let name = item
-            .get("squaddie")
+            .get("name")
+            .or_else(|| item.get("squaddie"))
             .or_else(|| item.get("username"))
             .and_then(|u| u.as_str())
             .map(String::from)

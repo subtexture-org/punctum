@@ -19,6 +19,8 @@ punctum/
     ├── lib.rs               # Compiled-in ontology + calamus OWL 2 QL query rewrite index
     ├── config.rs            # ~/.config/punctum/config.toml (port 7406, syrinx_url, pan_url, identity)
     ├── model.rs             # Plackett-Luce slates, Bernoulli solo threshold, 2-term decay, velocity
+    ├── vectors.rs           # Read-only mmap over Pan's qwen3-vl-embedding-2b usearch indexes + f16 cache
+    ├── probe.rs             # 5-head bootstrap L2 linear ensemble + 60/20/20 MMR active slate sampler
     ├── store.rs             # Append-only .nq ledger + Oxigraph + live `SERVICE punctum:score`
     ├── http.rs              # Axum 0.8 + utoipa Swagger UI + tessera bearer auth
     └── bin/
@@ -43,6 +45,7 @@ punctum/
 | `GET /punctum/health` | Daemon status, Pan URL, trial & scored-image counts per store |
 | `GET /punctum/whoami` | Caller identity verified via `tessera` |
 | `GET /punctum/stores` | Registered `{org}/{store}` Punctum stores |
+| `GET /punctum/{org}/{store}/queue` | Active 60/20/20 + MMR slates (`format=solo\|duel\|quad`, `limit`, `panStore`, `setId`) |
 | `POST /punctum/{org}/{store}/trials` | Record an immutable `solo` (1-up), `duel` (2-up), or `quad` (4-up) trial |
 | `POST /punctum/{org}/{store}/advise` | Non-blocking pre-render prompt check with novelty protection |
 | `GET\|POST /punctum/{org}/{store}/sparql` | Read-only SPARQL (rewritten via `calamus`) + `SERVICE punctum:score` |

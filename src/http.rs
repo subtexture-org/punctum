@@ -11,7 +11,9 @@
 use crate::model::{
     CandidateSlot, SamplingStrategy, TrialFormat, TrialOutcome, TrialRecord,
 };
+use crate::probe::{sample_queue, QueueResponse, QueueSlate};
 use crate::store::{new_id, now, PunctumStore, PUNCTUM_NS};
+use crate::vectors::VectorPool;
 use axum::extract::{Path, Query, State};
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -22,11 +24,12 @@ use oxigraph::model::GraphName;
 use oxigraph::sparql::results::{QueryResultsFormat, QueryResultsSerializer};
 use oxigraph::sparql::QueryResults;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 pub struct App {
     pub stores: Vec<Arc<PunctumStore>>,
+    pub pool: Arc<VectorPool>,
     pub index: calamus::Index,
     pub keyring: tessera::Keyring,
     pub started: DateTime<FixedOffset>,
@@ -67,9 +70,11 @@ fn find_store(app: &App, (org, name): &(String, String)) -> Result<Arc<PunctumSt
         title = "punctumd",
         description = "Punctum — standalone non-verbal preference engine for Subtexture. Rapid 1-up/2-up/4-up choice trials, feature-space gray-zone discovery, cross-squaddie dual-baseline scoring (`globalScore` + `storePercentile`), and non-blocking forward prompt advice."
     ),
-    paths(health, whoami, list_stores, post_trial, advise, sparql_get, sparql_post),
+    paths(health, whoami, list_stores, get_queue, post_trial, advise, sparql_get, sparql_post),
     components(schemas(
         ErrorBody,
+        QueueResponse,
+        QueueSlate,
         NewTrial,
         TrialRecord,
         CandidateSlot,
@@ -82,6 +87,7 @@ fn find_store(app: &App, (org, name): &(String, String)) -> Result<Arc<PunctumSt
     )),
     tags(
         (name = "meta", description = "Daemon health, caller identity, and store roster"),
+        (name = "queue", description = "Active 60/20/20 + MMR trial slate queue"),
         (name = "trials", description = "Record non-verbal preference trials"),
         (name = "advise", description = "Non-blocking pre-render prompt advisory"),
         (name = "query", description = "SPARQL + SERVICE punctum:score over a store")
@@ -95,6 +101,7 @@ pub fn router(app: Shared) -> Router {
         .route("/punctum/health", get(health))
         .route("/punctum/whoami", get(whoami))
         .route("/punctum/stores", get(list_stores))
+        .route("/punctum/{org}/{store}/queue", get(get_queue))
         .route("/punctum/{org}/{store}/trials", post(post_trial))
         .route("/punctum/{org}/{store}/advise", post(advise))
         .route("/punctum/{org}/{store}/sparql", get(sparql_get).post(sparql_post))
@@ -171,9 +178,129 @@ async fn health(State(app): State<Shared>) -> Response {
         "version": env!("CARGO_PKG_VERSION"),
         "started": app.started.to_rfc3339(),
         "panUrl": app.pan_url,
+        "vectorPool": {
+            "images": app.pool.len(),
+            "dim": app.pool.dim,
+            "matrixReady": app.pool.is_matrix_ready(),
+            "panStores": app.pool.store_indices.len(),
+        },
         "stores": stores,
     }))
     .into_response()
+}
+
+#[derive(Deserialize, utoipa::IntoParams)]
+#[serde(rename_all = "camelCase")]
+#[into_params(parameter_in = Query)]
+pub struct QueueParams {
+    #[serde(default = "default_format")]
+    pub format: TrialFormat,
+    #[serde(default = "default_limit")]
+    pub limit: usize,
+    #[serde(default)]
+    pub pan_store: Option<String>,
+    #[serde(default)]
+    pub set_id: Option<String>,
+}
+
+fn default_format() -> TrialFormat {
+    TrialFormat::Duel
+}
+
+fn default_limit() -> usize {
+    20
+}
+
+#[utoipa::path(
+    get,
+    path = "/punctum/{org}/{store}/queue",
+    tag = "queue",
+    params(
+        ("org" = String, Path, description = "judge org"),
+        ("store" = String, Path, description = "judge store"),
+        QueueParams
+    ),
+    responses((status = 200, body = QueueResponse), (status = 404, body = ErrorBody))
+)]
+async fn get_queue(
+    State(app): State<Shared>,
+    Path(id): Path<(String, String)>,
+    Query(q): Query<QueueParams>,
+) -> Response {
+    let ps = match find_store(&app, &id) {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    let pool = Arc::clone(&app.pool);
+    let pan_url = app.pan_url.clone();
+    let pan_store = q.pan_store.clone();
+    let set_id = q.set_id.clone();
+    let format = q.format;
+    let limit = q.limit;
+
+    let res = tokio::task::spawn_blocking(move || -> QueueResponse {
+        let allowed_set = set_id
+            .as_deref()
+            .and_then(|sid| fetch_pan_set_members(&pan_url, pan_store.as_deref(), sid));
+        let scores = ps.snapshot_scores();
+        let judged = ps.judged_iris();
+        let slates = sample_queue(
+            &pool,
+            &scores,
+            &judged,
+            format,
+            limit,
+            pan_store.as_deref(),
+            allowed_set.as_ref(),
+        );
+        QueueResponse { slates }
+    })
+    .await;
+
+    match res {
+        Ok(resp) => Json(resp).into_response(),
+        Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+fn fetch_pan_set_members(
+    pan_url: &str,
+    pan_store: Option<&str>,
+    set_id: &str,
+) -> Option<HashSet<String>> {
+    // Infer `org/store` from full set IRI `https://repolex.ai/{org}/{store}/pan/...` if not given.
+    let store_slug = pan_store.map(String::from).or_else(|| {
+        let rest = set_id.strip_prefix("https://repolex.ai/")?;
+        let mut parts = rest.split('/');
+        let org = parts.next()?;
+        let st = parts.next()?;
+        Some(format!("{org}/{st}"))
+    })?;
+    let clean_iri = set_id.trim().trim_start_matches('<').trim_end_matches('>');
+    let sparql = format!(
+        "PREFIX pan: <https://repolex.ai/ontology/pan/>
+         SELECT ?img WHERE {{ ?img pan:relatedToId <{clean_iri}> . }}"
+    );
+    let url = format!("{}/pan/{store_slug}/sparql", pan_url.trim_end_matches('/'));
+    let resp: serde_json::Value = reqwest::blocking::Client::new()
+        .post(&url)
+        .header("Content-Type", "application/sparql-query")
+        .body(sparql)
+        .timeout(std::time::Duration::from_secs(10))
+        .send()
+        .ok()?
+        .error_for_status()
+        .ok()?
+        .json()
+        .ok()?;
+    let bindings = resp.pointer("/results/bindings")?.as_array()?;
+    let mut set = HashSet::with_capacity(bindings.len());
+    for row in bindings {
+        if let Some(val) = row.pointer("/img/value").and_then(|v| v.as_str()) {
+            set.insert(val.to_string());
+        }
+    }
+    Some(set)
 }
 
 #[utoipa::path(get, path = "/punctum/stores", tag = "meta", responses((status = 200)))]
@@ -261,8 +388,21 @@ async fn post_trial(
         created_date: now(),
     };
     let rec_clone = record.clone();
-    match tokio::task::spawn_blocking(move || ps.record_trial(&rec_clone)).await {
-        Ok(Ok(_)) => (StatusCode::CREATED, Json(record)).into_response(),
+    let ps_for_write = Arc::clone(&ps);
+    let pool = Arc::clone(&app.pool);
+    match tokio::task::spawn_blocking(move || ps_for_write.record_trial(&rec_clone)).await {
+        Ok(Ok(_)) => {
+            let count = ps.trials_log.read().map(|l| l.len()).unwrap_or(0);
+            if !pool.is_empty() && count >= 3 && (count <= 25 || count % 10 == 0) {
+                let ps_bg = Arc::clone(&ps);
+                tokio::task::spawn_blocking(move || {
+                    if let Err(e) = ps_bg.retrain_from_pool(&pool) {
+                        eprintln!("punctumd: background probe retrain error: {e:#}");
+                    }
+                });
+            }
+            (StatusCode::CREATED, Json(record)).into_response()
+        }
         Ok(Err(e)) => error(StatusCode::BAD_REQUEST, e),
         Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
