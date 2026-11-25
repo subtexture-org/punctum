@@ -55,7 +55,9 @@ pub struct PunctumStore {
     pub landscape_graph: NamedNode,
     pub scores: Arc<RwLock<HashMap<String, ImageScore>>>,
     pub trials_log: Arc<RwLock<Vec<TrialRecord>>>,
-    pub probe: Arc<RwLock<Option<crate::probe::TrainedProbe>>>,
+    /// Trained multi-index probes keyed by ordered active index names
+    /// (e.g. `["qwen3-vl-embedding-2b"]` or `["qwen3-vl-embedding-2b", "dinov3-vith16plus-s512-clsmean"]`).
+    pub probes: Arc<RwLock<HashMap<Vec<String>, crate::probe::TrainedProbe>>>,
 }
 
 impl PunctumStore {
@@ -168,7 +170,7 @@ impl PunctumStore {
             landscape_graph,
             scores: Arc::new(RwLock::new(loaded_scores)),
             trials_log: Arc::new(RwLock::new(loaded_trials)),
-            probe: Arc::new(RwLock::new(None)),
+            probes: Arc::new(RwLock::new(HashMap::new())),
         })
     }
 
@@ -392,11 +394,12 @@ impl PunctumStore {
         self.scores.read().map(|m| m.clone()).unwrap_or_default()
     }
 
-    /// Fit the generalizing 5-head ensemble probe over `trials_log` by fetching ONLY
-    /// the vectors of images appearing in `trials_log` from `pand` (`POST /vectors`),
-    /// then score every populated Pan store in-place via `POST /score` with
-    /// `include_all_scores: true` so `SERVICE punctum:score` stays sub-millisecond
-    /// without `punctumd` holding any local vector matrix.
+    /// Fit generalizing 5-head multi-index ensemble probes over `trials_log` by
+    /// fetching ONLY the vectors of images appearing in `trials_log` from `pand`
+    /// (`POST /vectors`), then score every populated Pan store in-place via
+    /// `POST /score` with `include_all_scores: true`. Each store uses all
+    /// configured indexes that meet `min_coverage`, falling back cleanly to the
+    /// primary index while a new index is still backfilling.
     pub fn retrain_via_pan(&self, pan: &crate::vectors::PanClient) -> anyhow::Result<bool> {
         let trials = self
             .trials_log
@@ -407,40 +410,79 @@ impl PunctumStore {
             return Ok(false);
         }
 
+        let pan_stores = pan.refresh_stores(15);
+        if pan_stores.is_empty() {
+            return Ok(false);
+        }
+
+        // Discover distinct active index sets across stores + primary fallback.
+        let mut needed_index_names: Vec<String> = Vec::new();
+        let mut distinct_sets: Vec<Vec<(String, usize)>> = Vec::new();
+        let mut primary_spec: Option<(String, usize)> = None;
+
+        for st in &pan_stores {
+            let active = pan.active_indexes_for_store(st);
+            for (name, dim) in &active {
+                if !needed_index_names.contains(name) {
+                    needed_index_names.push(name.clone());
+                }
+                if name == pan.primary_index() && primary_spec.is_none() {
+                    primary_spec = Some((name.clone(), *dim));
+                }
+            }
+            if !active.is_empty() && !distinct_sets.contains(&active) {
+                distinct_sets.push(active);
+            }
+        }
+        if let Some(ps) = primary_spec {
+            let single = vec![ps];
+            if !distinct_sets.contains(&single) {
+                distinct_sets.push(single);
+            }
+        }
+
         let mut trial_iris: Vec<String> = Vec::new();
         for t in &trials {
             for c in &t.candidates {
                 trial_iris.push(c.image_id.clone());
             }
         }
-        let vectors = pan.fetch_vectors_by_iris(&trial_iris);
-        let dim = vectors
-            .values()
-            .next()
-            .map(|v| v.len())
-            .unwrap_or_else(|| pan.dim());
+        let vectors_by_index = pan.fetch_multi_index_vectors(&needed_index_names, &trial_iris);
 
-        let Some(probe) = crate::probe::TrainedProbe::fit_from_vectors(dim, &vectors, &trials, now()) else {
+        let mut fitted: HashMap<Vec<String>, crate::probe::TrainedProbe> = HashMap::new();
+        let ts = now();
+        for idx_set in &distinct_sets {
+            let specs: Vec<(String, usize, f32)> = idx_set
+                .iter()
+                .map(|(name, dim)| (name.clone(), *dim, pan.l2_lambda_for(name)))
+                .collect();
+            if let Some(probe) =
+                crate::probe::TrainedProbe::fit_multi_index(&specs, &vectors_by_index, &trials, ts)
+            {
+                let key: Vec<String> = idx_set.iter().map(|(n, _)| n.clone()).collect();
+                fitted.insert(key, probe);
+            }
+        }
+        if fitted.is_empty() {
             return Ok(false);
-        };
-        let (heads, bias) = probe.heads_and_bias();
-        if let Ok(mut guard) = self.probe.write() {
-            *guard = Some(probe);
+        }
+        if let Ok(mut guard) = self.probes.write() {
+            *guard = fitted.clone();
         }
 
-        let pan_stores = pan.refresh_stores(15);
+        let primary_key = vec![pan.primary_index().to_string()];
         let mut new_scores: HashMap<String, ImageScore> = HashMap::new();
 
         for st in &pan_stores {
-            if st.dim != dim {
+            let active = pan.active_indexes_for_store(st);
+            let active_key: Vec<String> = active.iter().map(|(n, _)| n.clone()).collect();
+            let Some(probe) = fitted.get(&active_key).or_else(|| fitted.get(&primary_key)) else {
                 continue;
-            }
+            };
+            let (indexes, bias) = probe.pan_index_heads_and_bias();
             let req = crate::vectors::PanScoreRequest {
-                indexes: vec![crate::vectors::PanIndexHeads {
-                    index: pan.index_name().to_string(),
-                    heads: heads.clone(),
-                }],
-                bias: bias.clone(),
+                indexes,
+                bias,
                 exclude_rejected: true,
                 exclude_ids: Vec::new(),
                 where_clause: None,
@@ -489,15 +531,12 @@ impl PunctumStore {
         &self,
         pan: &crate::vectors::PanClient,
         st: &crate::vectors::PanStoreMeta,
-        heads: &[Vec<f32>],
-        bias: &[f32],
+        indexes: Vec<crate::vectors::PanIndexHeads>,
+        bias: Vec<f32>,
     ) {
         let req = crate::vectors::PanScoreRequest {
-            indexes: vec![crate::vectors::PanIndexHeads {
-                index: pan.index_name().to_string(),
-                heads: heads.to_vec(),
-            }],
-            bias: bias.to_vec(),
+            indexes,
+            bias,
             exclude_rejected: true,
             exclude_ids: Vec::new(),
             where_clause: None,
@@ -533,8 +572,7 @@ impl PunctumStore {
 
     /// Build a live, fresh active-learning queue directly from `pand` `POST /score`
     /// + `POST /vectors` over only the ~256-item shortlist.
-    /// Guarantees new renders, external `subtexture-ui` rejects, and un-rejects
-    /// are reflected immediately on the very next `/queue` call.
+    /// Automatically uses every configured index that meets `min_coverage` on each store.
     pub fn build_queue_via_pan(
         &self,
         pan: &crate::vectors::PanClient,
@@ -548,7 +586,6 @@ impl PunctumStore {
             return Vec::new();
         }
 
-        // Narrow target stores by explicit `panStore` or inferred from `setId` IRI.
         let inferred_store: Option<String> = pan_store_filter.map(String::from).or_else(|| {
             let sid = set_id?;
             let rest = sid.strip_prefix("https://repolex.ai/")?;
@@ -567,19 +604,10 @@ impl PunctumStore {
         }
 
         let judged = self.judged_iris();
-        let probe_opt = self.probe.read().ok().and_then(|g| g.clone());
-        let has_model = probe_opt.is_some() && judged.len() >= 5;
+        let probes_snap = self.probes.read().ok().map(|g| g.clone()).unwrap_or_default();
+        let has_model = !probes_snap.is_empty() && judged.len() >= 5;
+        let primary_key = vec![pan.primary_index().to_string()];
 
-        let dim = probe_opt
-            .as_ref()
-            .map(|p| p.dim())
-            .unwrap_or_else(|| target_stores[0].dim);
-        let (heads, bias) = match &probe_opt {
-            Some(p) => p.heads_and_bias(),
-            None => (vec![vec![0.0_f32; dim]], vec![0.0_f32]),
-        };
-
-        // Partition already-judged bare media IDs per store so `pand` excludes them natively.
         let mut judged_by_store: HashMap<String, Vec<String>> = HashMap::new();
         for iri in &judged {
             if let Some((org, st, bare_id)) = crate::vectors::parse_pan_image_iri(iri) {
@@ -623,15 +651,36 @@ impl PunctumStore {
         let mut shortlist_iris: Vec<String> = Vec::new();
 
         for st in &target_stores {
-            if st.dim != dim {
+            let active = pan.active_indexes_for_store(st);
+            if active.is_empty() {
                 continue;
             }
+            let active_key: Vec<String> = active.iter().map(|(n, _)| n.clone()).collect();
+            let (indexes, bias) = if let Some(probe) =
+                probes_snap.get(&active_key).or_else(|| probes_snap.get(&primary_key))
+            {
+                probe.pan_index_heads_and_bias()
+            } else {
+                // Cold start: zero-weight head on the primary active index.
+                let (ref name, dim) = active[0];
+                (
+                    vec![crate::vectors::PanIndexHeads {
+                        index: name.clone(),
+                        heads: vec![vec![0.0_f32; dim]],
+                    }],
+                    vec![0.0_f32],
+                )
+            };
+
             let exclude_ids = judged_by_store.remove(&st.slug).unwrap_or_default();
             let req = crate::vectors::PanScoreRequest {
-                indexes: vec![crate::vectors::PanIndexHeads {
-                    index: pan.index_name().to_string(),
-                    heads: heads.clone(),
-                }],
+                indexes: indexes
+                    .iter()
+                    .map(|ih| crate::vectors::PanIndexHeads {
+                        index: ih.index.clone(),
+                        heads: ih.heads.clone(),
+                    })
+                    .collect(),
                 bias: bias.clone(),
                 exclude_rejected: true,
                 exclude_ids,
@@ -648,13 +697,11 @@ impl PunctumStore {
             let Ok(resp) = pan.score_store(&st.org, &st.store, &req) else {
                 continue;
             };
-            // If unfiltered store counts changed (new render, external reject, or un-reject),
-            // refresh this store's slice of `self.scores` so `SERVICE punctum:score` stays live.
             if set_id.is_none() {
                 let curr = (resp.scored, resp.excluded);
                 if pan.last_store_stats(&st.slug) != Some(curr) {
                     pan.record_store_stats(&st.slug, resp.scored, resp.excluded);
-                    self.refresh_single_store_scores(pan, st, &heads, &bias);
+                    self.refresh_single_store_scores(pan, st, indexes, bias);
                 }
             }
             let map_row = |row: crate::vectors::PanScoreRow, iris_out: &mut Vec<String>| {
@@ -682,7 +729,7 @@ impl PunctumStore {
         if shortlist_iris.is_empty() {
             return Vec::new();
         }
-        shortlist.vectors = pan.fetch_vectors_by_iris(&shortlist_iris);
+        shortlist.vectors = pan.fetch_vectors_for_index(pan.primary_index(), &shortlist_iris);
         crate::probe::sample_queue_from_shortlist(&shortlist, &judged, format, limit, has_model)
     }
 

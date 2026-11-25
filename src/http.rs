@@ -183,10 +183,20 @@ async fn health(State(app): State<Shared>) -> Response {
         "panUrl": app.pan_url,
         "vectorPool": {
             "mode": "pan-remote",
+            "configuredEmbeddings": app.pan.embeddings(),
             "images": app.pan.total_images(),
             "dim": app.pan.dim(),
             "matrixReady": app.pan.is_ready(),
             "panStores": app.pan.pan_store_count(),
+            "activeIndexesByStore": app.pan.cached_stores().into_iter().map(|st| {
+                let active: Vec<String> = app
+                    .pan
+                    .active_indexes_for_store(&st)
+                    .into_iter()
+                    .map(|(n, _)| n)
+                    .collect();
+                (st.slug, serde_json::json!(active))
+            }).collect::<serde_json::Map<String, serde_json::Value>>(),
             "storeStats": app.pan.all_store_stats().into_iter().map(|(slug, (scored, excluded))| {
                 (slug, serde_json::json!({ "scored": scored, "excluded": excluded }))
             }).collect::<serde_json::Map<String, serde_json::Value>>(),

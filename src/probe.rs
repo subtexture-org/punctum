@@ -1,18 +1,17 @@
-//! Generalizing preference probe & active 60/20/20 + MMR queue sampler.
+//! Generalizing multi-index preference probe & active 60/20/20 + MMR queue sampler.
 //!
 //! Architecture:
-//!   - **5-head bootstrap ensemble of L2-regularized linear probes** trained on
-//!     the vectors of images appearing in a judge's trials (fetched via `pand`
-//!     `POST /pan/{org}/{store}/vectors`), using unified **Solo Bernoulli +
-//!     Duel/Trio/Quad Plackett-Luce** losses with 21-day exponential temporal decay.
-//!   - **In-place Pan scoring:** `TrainedProbe::heads_and_bias()` hands the 5
-//!     weight vectors + biases to `pand` `POST /pan/{org}/{store}/score`, which
-//!     scores every non-rejected image in-place and returns `top`, `gray_zone`,
-//!     and `random` slices (plus optional `all` scores for `SERVICE punctum:score`).
+//!   - **5-head bootstrap ensemble of L2-regularized additive linear probes**
+//!     (`u_h(x) = b_h + sum_m w_{h,m} dot x_m`) trained over any configured set
+//!     of Pan embedding indexes (`qwen3-vl-embedding-2b`, `dinov3-vith16plus-s512-clsmean`,
+//!     etc.), using unified **Solo Bernoulli + Duel/Trio/Quad Plackett-Luce** losses
+//!     with 21-day exponential temporal decay.
+//!   - **In-place Pan scoring:** `TrainedProbe::pan_index_heads_and_bias()` hands
+//!     the per-index weight vectors + biases to `pand` `POST /pan/{org}/{store}/score`,
+//!     which scores every non-rejected image in-place without concatenating matrices.
 //!   - **Active Queue (`sample_queue_from_shortlist`):** 60% `gray-zone`,
 //!     20% `confirm`, 20% `explore` — deduplicated via MMR (`gamma = 0.4`) with
-//!     a cosine distance floor (`> 0.04`) inside every `duel`/`trio`/`quad` slate
-//!     using only the ~256 shortlist vectors.
+//!     a cosine distance floor (`> 0.04`) inside every multi-image slate.
 
 use crate::model::{
     binary_entropy_normalized, plackett_luce_grad_wrt_utilities, sigmoid, temporal_sample_weight,
@@ -20,6 +19,7 @@ use crate::model::{
 };
 #[cfg(test)]
 use crate::model::ImageScore;
+use crate::vectors::PanIndexHeads;
 use chrono::{DateTime, FixedOffset};
 use rand::seq::SliceRandom;
 use rand::Rng;
@@ -27,7 +27,8 @@ use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 
 const ENSEMBLE_HEADS: usize = 5;
-const L2_LAMBDA: f32 = 0.08;
+#[cfg(test)]
+const DEFAULT_L2_LAMBDA: f32 = 0.08;
 const TRAIN_EPOCHS: usize = 45;
 const TRAIN_LR: f32 = 0.25;
 const MMR_GAMMA: f64 = 0.4;
@@ -47,15 +48,17 @@ pub struct QueueResponse {
 }
 
 #[derive(Clone, Debug)]
-struct LinearHead {
-    weights: Vec<f32>,
+struct MultiIndexLinearHead {
+    /// Parallel to `TrainedProbe::index_specs`: one weight vector per active index.
+    weights_by_index: Vec<Vec<f32>>,
     bias: f32,
 }
 
 #[derive(Clone, Debug)]
 pub struct TrainedProbe {
-    dim: usize,
-    heads: Vec<LinearHead>,
+    /// Ordered `(index_name, dim)` for each embedding index in this probe.
+    index_specs: Vec<(String, usize)>,
+    heads: Vec<MultiIndexLinearHead>,
 }
 
 #[derive(Clone, Debug)]
@@ -80,43 +83,74 @@ pub fn uncertainty_from_mean_std(mean: f64, std: f64) -> f64 {
     (0.65 * entropy + 0.35 * (std * 4.0).clamp(0.0, 1.0)).clamp(0.0, 1.0)
 }
 
-enum TrainingExample {
+enum MultiTrainingExample {
     Solo {
-        vec: Vec<f32>,
+        /// Parallel to `specs`: one vector per active index.
+        vecs: Vec<Vec<f32>>,
         liked: bool,
         weight: f32,
     },
     Slate {
-        vecs: Vec<Vec<f32>>,
+        /// `candidates[c][m]` = vector for candidate `c` in index `m`.
+        candidates: Vec<Vec<Vec<f32>>>,
         winner_idx: usize,
         weight: f32,
     },
 }
 
 impl TrainedProbe {
-    pub fn dim(&self) -> usize {
-        self.dim
+    pub fn index_names(&self) -> Vec<String> {
+        self.index_specs.iter().map(|(n, _)| n.clone()).collect()
     }
 
-    pub fn heads_and_bias(&self) -> (Vec<Vec<f32>>, Vec<f32>) {
-        let heads = self.heads.iter().map(|h| h.weights.clone()).collect();
+    pub fn index_specs(&self) -> &[(String, usize)] {
+        &self.index_specs
+    }
+
+    /// Build the exact `indexes: [{ index, heads }]` + `bias` payload for `pand` `POST /score`.
+    pub fn pan_index_heads_and_bias(&self) -> (Vec<PanIndexHeads>, Vec<f32>) {
+        let mut indexes = Vec::with_capacity(self.index_specs.len());
+        for (m, (name, _dim)) in self.index_specs.iter().enumerate() {
+            let heads = self
+                .heads
+                .iter()
+                .map(|h| h.weights_by_index[m].clone())
+                .collect();
+            indexes.push(PanIndexHeads {
+                index: name.clone(),
+                heads,
+            });
+        }
         let bias = self.heads.iter().map(|h| h.bias).collect();
-        (heads, bias)
+        (indexes, bias)
     }
 
-    /// Fit a 5-head bootstrap ensemble probe from `trials` using only the vectors
-    /// of images appearing in those trials. Returns `None` if fewer than 3 usable
-    /// examples exist.
-    pub fn fit_from_vectors(
-        dim: usize,
-        vectors: &HashMap<String, Vec<f32>>,
+    /// Fit a 5-head additive multi-index bootstrap ensemble from `trials`.
+    /// `specs` is `&[(index_name, dim, l2_lambda)]`.
+    /// Returns `None` if fewer than 3 usable examples have vectors in every index of `specs`.
+    pub fn fit_multi_index(
+        specs: &[(String, usize, f32)],
+        vectors_by_index: &HashMap<String, HashMap<String, Vec<f32>>>,
         trials: &[TrialRecord],
         now: DateTime<FixedOffset>,
     ) -> Option<Self> {
-        if dim == 0 || vectors.is_empty() {
+        if specs.is_empty() || specs.iter().any(|(_, d, _)| *d == 0) {
             return None;
         }
-        let mut examples: Vec<TrainingExample> = Vec::new();
+
+        let gather_image = |iri: &str| -> Option<Vec<Vec<f32>>> {
+            let mut out = Vec::with_capacity(specs.len());
+            for (name, dim, _) in specs {
+                let v = vectors_by_index.get(name)?.get(iri)?;
+                if v.len() != *dim {
+                    return None;
+                }
+                out.push(v.clone());
+            }
+            Some(out)
+        };
+
+        let mut examples: Vec<MultiTrainingExample> = Vec::new();
 
         for t in trials {
             if t.is_afk {
@@ -130,35 +164,31 @@ impl TrainedProbe {
             match (t.trial_format, t.trial_outcome) {
                 (TrialFormat::Solo, TrialOutcome::Liked | TrialOutcome::Disliked) => {
                     if let Some(c) = t.candidates.first() {
-                        if let Some(v) = vectors.get(&c.image_id) {
-                            if v.len() == dim {
-                                examples.push(TrainingExample::Solo {
-                                    vec: v.clone(),
-                                    liked: t.trial_outcome == TrialOutcome::Liked,
-                                    weight,
-                                });
-                            }
+                        if let Some(vecs) = gather_image(&c.image_id) {
+                            examples.push(MultiTrainingExample::Solo {
+                                vecs,
+                                liked: t.trial_outcome == TrialOutcome::Liked,
+                                weight,
+                            });
                         }
                     }
                 }
                 (TrialFormat::Duel | TrialFormat::Trio | TrialFormat::Quad, TrialOutcome::Selected) => {
                     if let Some(win_iri) = &t.winner_id {
-                        let mut vecs = Vec::with_capacity(t.candidates.len());
+                        let mut cands = Vec::with_capacity(t.candidates.len());
                         let mut win_idx = None;
                         for c in &t.candidates {
-                            if let Some(v) = vectors.get(&c.image_id) {
-                                if v.len() == dim {
-                                    if &c.image_id == win_iri {
-                                        win_idx = Some(vecs.len());
-                                    }
-                                    vecs.push(v.clone());
+                            if let Some(vecs) = gather_image(&c.image_id) {
+                                if &c.image_id == win_iri {
+                                    win_idx = Some(cands.len());
                                 }
+                                cands.push(vecs);
                             }
                         }
                         if let Some(wi) = win_idx {
-                            if vecs.len() >= 2 {
-                                examples.push(TrainingExample::Slate {
-                                    vecs,
+                            if cands.len() >= 2 {
+                                examples.push(MultiTrainingExample::Slate {
+                                    candidates: cands,
                                     winner_idx: wi,
                                     weight,
                                 });
@@ -168,14 +198,12 @@ impl TrainedProbe {
                 }
                 (TrialFormat::Duel | TrialFormat::Trio | TrialFormat::Quad, TrialOutcome::None) => {
                     for c in &t.candidates {
-                        if let Some(v) = vectors.get(&c.image_id) {
-                            if v.len() == dim {
-                                examples.push(TrainingExample::Solo {
-                                    vec: v.clone(),
-                                    liked: false,
-                                    weight: weight * 0.5,
-                                });
-                            }
+                        if let Some(vecs) = gather_image(&c.image_id) {
+                            examples.push(MultiTrainingExample::Solo {
+                                vecs,
+                                liked: false,
+                                weight: weight * 0.5,
+                            });
                         }
                     }
                 }
@@ -187,6 +215,7 @@ impl TrainedProbe {
             return None;
         }
 
+        let dims_and_lambdas: Vec<(usize, f32)> = specs.iter().map(|(_, d, l)| (*d, *l)).collect();
         let mut rng = rand::thread_rng();
         let mut heads = Vec::with_capacity(ENSEMBLE_HEADS);
 
@@ -200,21 +229,65 @@ impl TrainedProbe {
                     mult[pick] += 1.0;
                 }
             }
-            heads.push(fit_single_head(dim, &examples, &mult));
+            heads.push(fit_single_multi_head(&dims_and_lambdas, &examples, &mult));
         }
 
-        Some(Self { dim, heads })
+        Some(Self {
+            index_specs: specs.iter().map(|(n, d, _)| (n.clone(), *d)).collect(),
+            heads,
+        })
     }
 
     #[cfg(test)]
-    pub fn score_vectors(&self, vectors: &HashMap<String, Vec<f32>>) -> HashMap<String, ImageScore> {
+    pub fn fit_from_vectors(
+        index_name: &str,
+        dim: usize,
+        vectors: &HashMap<String, Vec<f32>>,
+        trials: &[TrialRecord],
+        now: DateTime<FixedOffset>,
+    ) -> Option<Self> {
+        let mut map = HashMap::new();
+        map.insert(index_name.to_string(), vectors.clone());
+        Self::fit_multi_index(
+            &[(index_name.to_string(), dim, DEFAULT_L2_LAMBDA)],
+            &map,
+            trials,
+            now,
+        )
+    }
+
+    #[cfg(test)]
+    pub fn score_multi_vectors(
+        &self,
+        vectors_by_index: &HashMap<String, HashMap<String, Vec<f32>>>,
+        iris: &[String],
+    ) -> HashMap<String, ImageScore> {
         let h_count = self.heads.len().max(1) as f64;
-        let mut out = HashMap::with_capacity(vectors.len());
-        for (iri, vec) in vectors {
+        let mut out = HashMap::with_capacity(iris.len());
+        for iri in iris {
+            let mut per_idx = Vec::with_capacity(self.index_specs.len());
+            let mut ok = true;
+            for (name, _) in &self.index_specs {
+                if let Some(v) = vectors_by_index.get(name).and_then(|m| m.get(iri)) {
+                    per_idx.push(v);
+                } else {
+                    ok = false;
+                    break;
+                }
+            }
+            if !ok {
+                continue;
+            }
             let probs: Vec<f64> = self
                 .heads
                 .iter()
-                .map(|h| sigmoid((dot(&h.weights, vec) + h.bias) as f64))
+                .map(|h| {
+                    let mut u = h.bias;
+                    for (w, v) in h.weights_by_index.iter().zip(per_idx.iter()) {
+                        u += dot(w, v);
+                    }
+                    sigmoid(u as f64)
+                })
                 .collect();
             let mean_p = probs.iter().sum::<f64>() / h_count;
             let var_p = probs.iter().map(|p| (p - mean_p).powi(2)).sum::<f64>() / h_count;
@@ -232,25 +305,34 @@ impl TrainedProbe {
     }
 }
 
-fn fit_single_head(dim: usize, examples: &[TrainingExample], mult: &[f32]) -> LinearHead {
-    let mut w = vec![0.0_f32; dim];
+fn fit_single_multi_head(
+    dims_and_lambdas: &[(usize, f32)],
+    examples: &[MultiTrainingExample],
+    mult: &[f32],
+) -> MultiIndexLinearHead {
+    let n_idx = dims_and_lambdas.len();
+    let mut w: Vec<Vec<f32>> = dims_and_lambdas.iter().map(|&(d, _)| vec![0.0_f32; d]).collect();
     let mut b = 0.0_f32;
+
     let total_w: f32 = examples
         .iter()
         .zip(mult.iter())
         .map(|(ex, &m)| {
             let ew = match ex {
-                TrainingExample::Solo { weight, .. } | TrainingExample::Slate { weight, .. } => *weight,
+                MultiTrainingExample::Solo { weight, .. }
+                | MultiTrainingExample::Slate { weight, .. } => *weight,
             };
             ew * m
         })
         .sum::<f32>()
         .max(1.0);
 
-    let mut grad_w = vec![0.0_f32; dim];
+    let mut grad_w: Vec<Vec<f32>> = dims_and_lambdas.iter().map(|&(d, _)| vec![0.0_f32; d]).collect();
 
     for epoch in 0..TRAIN_EPOCHS {
-        grad_w.fill(0.0);
+        for gw in &mut grad_w {
+            gw.fill(0.0);
+        }
         let mut grad_b = 0.0_f32;
 
         for (ex, &m) in examples.iter().zip(mult.iter()) {
@@ -258,27 +340,43 @@ fn fit_single_head(dim: usize, examples: &[TrainingExample], mult: &[f32]) -> Li
                 continue;
             }
             match ex {
-                TrainingExample::Solo { vec, liked, weight } => {
-                    let u = dot(&w, vec) + b;
+                MultiTrainingExample::Solo { vecs, liked, weight } => {
+                    let mut u = b;
+                    for k in 0..n_idx {
+                        u += dot(&w[k], &vecs[k]);
+                    }
                     let p = sigmoid(u as f64) as f32;
                     let y = if *liked { 1.0_f32 } else { 0.0_f32 };
                     let coeff = (y - p) * (*weight) * m;
-                    for (gw, &x) in grad_w.iter_mut().zip(vec.iter()) {
-                        *gw += coeff * x;
+                    for k in 0..n_idx {
+                        for (gw, &x) in grad_w[k].iter_mut().zip(vecs[k].iter()) {
+                            *gw += coeff * x;
+                        }
                     }
                     grad_b += coeff;
                 }
-                TrainingExample::Slate {
-                    vecs,
+                MultiTrainingExample::Slate {
+                    candidates,
                     winner_idx,
                     weight,
                 } => {
-                    let utils: Vec<f64> = vecs.iter().map(|v| (dot(&w, v) + b) as f64).collect();
+                    let utils: Vec<f64> = candidates
+                        .iter()
+                        .map(|c_vecs| {
+                            let mut u = b;
+                            for k in 0..n_idx {
+                                u += dot(&w[k], &c_vecs[k]);
+                            }
+                            u as f64
+                        })
+                        .collect();
                     let pl_grads = plackett_luce_grad_wrt_utilities(&utils, *winner_idx);
-                    for (v, g) in vecs.iter().zip(pl_grads.into_iter()) {
+                    for (c_vecs, g) in candidates.iter().zip(pl_grads.into_iter()) {
                         let coeff = (g as f32) * (*weight) * m;
-                        for (gw, &x) in grad_w.iter_mut().zip(v.iter()) {
-                            *gw += coeff * x;
+                        for k in 0..n_idx {
+                            for (gw, &x) in grad_w[k].iter_mut().zip(c_vecs[k].iter()) {
+                                *gw += coeff * x;
+                            }
                         }
                     }
                 }
@@ -286,14 +384,21 @@ fn fit_single_head(dim: usize, examples: &[TrainingExample], mult: &[f32]) -> Li
         }
 
         let step = TRAIN_LR / (1.0 + 0.04 * epoch as f32);
-        for i in 0..dim {
-            let g = grad_w[i] / total_w - L2_LAMBDA * w[i];
-            w[i] += step * g;
+        for k in 0..n_idx {
+            let lambda = dims_and_lambdas[k].1;
+            let dim = dims_and_lambdas[k].0;
+            for i in 0..dim {
+                let g = grad_w[k][i] / total_w - lambda * w[k][i];
+                w[k][i] += step * g;
+            }
         }
         b += step * (grad_b / total_w);
     }
 
-    LinearHead { weights: w, bias: b }
+    MultiIndexLinearHead {
+        weights_by_index: w,
+        bias: b,
+    }
 }
 
 /// Assemble `limit` active-learning slates (`solo`, `duel`, `trio`, or `quad`)
@@ -312,7 +417,6 @@ pub fn sample_queue_from_shortlist(
     let k = format.expected_candidates();
     let limit = limit.clamp(1, 100);
 
-    // Deduplicate all candidates by image_iri and build a unified index table.
     let mut items: Vec<ShortlistCandidate> = Vec::new();
     let mut iri_to_idx: HashMap<String, usize> = HashMap::new();
     let mut push_item = |c: &ShortlistCandidate| -> usize {
@@ -353,7 +457,6 @@ pub fn sample_queue_from_shortlist(
         return Vec::new();
     }
 
-    // Fallback pool if all random items were judged.
     if explore_pool.len() < k {
         explore_pool = (0..items.len()).collect();
     }
@@ -381,7 +484,6 @@ pub fn sample_queue_from_shortlist(
         let mut chosen_idxs: Vec<usize> = Vec::with_capacity(k);
         let mut chosen_vecs: Vec<Vec<f32>> = Vec::with_capacity(k);
 
-        // Pick anchor via MMR over top-64 ranked candidates in this stratum.
         let mut best_anchor: Option<(usize, Vec<f32>, f64)> = None;
         for &(idx, base_score) in primary_candidates.iter().take(64) {
             if used.contains(&idx) {
@@ -407,8 +509,6 @@ pub fn sample_queue_from_shortlist(
             anchors.push(v);
         }
 
-        // Fill remaining slots honoring cosine distance floor (> 0.04) so seed-twins
-        // are not identical on screen.
         let candidate_iter = primary_candidates
             .iter()
             .map(|&(i, _)| i)
@@ -435,7 +535,6 @@ pub fn sample_queue_from_shortlist(
             chosen_vecs.push(v.clone());
         }
 
-        // Fallback if strict cosine floor ran dry.
         if chosen_idxs.len() < k {
             for idx in 0..items.len() {
                 if chosen_idxs.len() >= k {
@@ -452,7 +551,6 @@ pub fn sample_queue_from_shortlist(
             return None;
         }
 
-        // Randomize slot order (left/middle/right) to eliminate position bias.
         chosen_idxs.shuffle(rng);
         let candidates: Vec<CandidateSlot> = chosen_idxs
             .into_iter()
@@ -527,22 +625,32 @@ mod tests {
 
     #[test]
     fn probe_generalizes_and_samples_quad_trio_solo_from_shortlist() {
-        let mut vectors: HashMap<String, Vec<f32>> = HashMap::new();
+        let mut qwen_vecs: HashMap<String, Vec<f32>> = HashMap::new();
+        let mut dino_vecs: HashMap<String, Vec<f32>> = HashMap::new();
+        let mut all_iris = Vec::new();
         let mut iris_a = Vec::new();
         let mut iris_b = Vec::new();
         for i in 0..10 {
             let iri = format!("https://repolex.ai/7r1pl3f0rc3/s3lk13/pan/Image/a{i}");
-            let mut v = vec![1.0, 0.05 * i as f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
-            l2_normalize_in_place(&mut v);
-            vectors.insert(iri.clone(), v);
-            iris_a.push(iri);
+            let mut q = vec![1.0, 0.05 * i as f32, 0.0, 0.0];
+            l2_normalize_in_place(&mut q);
+            let mut d = vec![0.0, 1.0, 0.05 * i as f32, 0.0, 0.0, 0.0];
+            l2_normalize_in_place(&mut d);
+            qwen_vecs.insert(iri.clone(), q);
+            dino_vecs.insert(iri.clone(), d);
+            iris_a.push(iri.clone());
+            all_iris.push(iri);
         }
         for i in 0..10 {
             let iri = format!("https://repolex.ai/7r1pl3f0rc3/s3lk13/pan/Image/b{i}");
-            let mut v = vec![0.0, 0.0, 1.0, 0.05 * i as f32, 0.0, 0.0, 0.0, 0.0];
-            l2_normalize_in_place(&mut v);
-            vectors.insert(iri.clone(), v);
-            iris_b.push(iri);
+            let mut q = vec![0.0, 0.0, 1.0, 0.05 * i as f32];
+            l2_normalize_in_place(&mut q);
+            let mut d = vec![0.0, 0.0, 0.0, 1.0, 0.05 * i as f32, 0.0];
+            l2_normalize_in_place(&mut d);
+            qwen_vecs.insert(iri.clone(), q);
+            dino_vecs.insert(iri.clone(), d);
+            iris_b.push(iri.clone());
+            all_iris.push(iri);
         }
 
         let ts = now();
@@ -588,18 +696,32 @@ mod tests {
             });
         }
 
-        let probe = TrainedProbe::fit_from_vectors(8, &vectors, &trials, ts).expect("probe fits");
-        let scores = probe.score_vectors(&vectors);
+        // Verify multi-index additive training (4-d qwen + 6-d dino).
+        let mut by_idx = HashMap::new();
+        by_idx.insert("qwen".to_string(), qwen_vecs.clone());
+        by_idx.insert("dino".to_string(), dino_vecs);
+        let specs = vec![
+            ("qwen".to_string(), 4, DEFAULT_L2_LAMBDA),
+            ("dino".to_string(), 6, DEFAULT_L2_LAMBDA),
+        ];
+        let probe = TrainedProbe::fit_multi_index(&specs, &by_idx, &trials, ts).expect("multi probe fits");
+        let (pan_heads, bias) = probe.pan_index_heads_and_bias();
+        assert_eq!(pan_heads.len(), 2);
+        assert_eq!(pan_heads[0].index, "qwen");
+        assert_eq!(pan_heads[0].heads.len(), ENSEMBLE_HEADS);
+        assert_eq!(pan_heads[1].index, "dino");
+        assert_eq!(bias.len(), ENSEMBLE_HEADS);
 
+        let scores = probe.score_multi_vectors(&by_idx, &all_iris);
         let score_unjudged_a = scores[&iris_a[8]].global_score;
         let score_unjudged_b = scores[&iris_b[8]].global_score;
         assert!(
             score_unjudged_a > score_unjudged_b + 0.15,
-            "expected generalization: A={score_unjudged_a:.3} vs B={score_unjudged_b:.3}"
+            "expected multi-index generalization: A={score_unjudged_a:.3} vs B={score_unjudged_b:.3}"
         );
 
         let mut shortlist = Shortlist {
-            vectors: vectors.clone(),
+            vectors: qwen_vecs,
             ..Default::default()
         };
         for (iri, sc) in &scores {

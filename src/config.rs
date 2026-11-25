@@ -1,8 +1,49 @@
 //! Daemon configuration for `punctumd`, matching `horaed` / `pand` conventions.
 //! Reads `~/.config/punctum/config.toml` when present; defaults work out of the box.
+//!
+//! Pluggable embedding setup: override `[[embeddings]]` in `config.toml` to swap
+//! or add any named Pan vector index without recompiling `punctumd`.
 
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+
+pub const DEFAULT_PRIMARY_INDEX: &str = "qwen3-vl-embedding-2b";
+pub const DEFAULT_DINO_INDEX: &str = "dinov3-vith16plus-s512-clsmean";
+
+/// One named Pan vector index participating in Punctum's additive linear probe.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct EmbeddingSpec {
+    /// Exact Pan index name (must match `GET /pan/stores` -> `indexes.<name>`).
+    pub index: String,
+    /// Minimum fraction `[0.0, 1.0]` of a store's primary-index images that must
+    /// be embedded in this index before Punctum includes it in that store's
+    /// `POST /pan/{org}/{store}/score` call (prevents dropping un-backfilled
+    /// images while a backfill is still running).
+    #[serde(default = "default_min_coverage")]
+    pub min_coverage: f64,
+    /// Optional per-index L2 regularization override (defaults to `0.08`).
+    #[serde(default)]
+    pub l2_lambda: Option<f32>,
+}
+
+fn default_min_coverage() -> f64 {
+    0.80
+}
+
+pub fn default_embeddings() -> Vec<EmbeddingSpec> {
+    vec![
+        EmbeddingSpec {
+            index: DEFAULT_PRIMARY_INDEX.into(),
+            min_coverage: 0.0,
+            l2_lambda: None,
+        },
+        EmbeddingSpec {
+            index: DEFAULT_DINO_INDEX.into(),
+            min_coverage: 0.80,
+            l2_lambda: None,
+        },
+    ]
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Config {
@@ -14,6 +55,8 @@ pub struct Config {
     pub pan_url: String,
     #[serde(default = "default_identity")]
     pub identity: String,
+    #[serde(default = "default_embeddings")]
+    pub embeddings: Vec<EmbeddingSpec>,
 }
 
 fn default_port() -> u16 {
@@ -39,6 +82,7 @@ impl Default for Config {
             syrinx_url: default_syrinx_url(),
             pan_url: default_pan_url(),
             identity: default_identity(),
+            embeddings: default_embeddings(),
         }
     }
 }
@@ -56,6 +100,9 @@ pub fn load() -> anyhow::Result<Config> {
         return Ok(Config::default());
     }
     let text = std::fs::read_to_string(&path)?;
-    let cfg: Config = toml::from_str(&text)?;
+    let mut cfg: Config = toml::from_str(&text)?;
+    if cfg.embeddings.is_empty() {
+        cfg.embeddings = default_embeddings();
+    }
     Ok(cfg)
 }

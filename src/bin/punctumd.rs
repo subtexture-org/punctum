@@ -4,7 +4,7 @@
 //! `.punctum/_ignore/` Oxigraph + `.nq` ledger, mmaps all Pan stores'
 //! `qwen3-vl-embedding-2b` `usearch` indexes read-only, and serves `:7406`.
 
-use punctum::vectors::{discover_pan_stores_from_config, PanClient, PanStoreDir, DEFAULT_INDEX_NAME};
+use punctum::vectors::{discover_pan_stores_from_config, PanClient, PanStoreDir};
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -72,7 +72,7 @@ async fn run() -> anyhow::Result<()> {
 
     // Zero local vector matrix: all vectors live in `pand` and are accessed on demand
     // via `POST /pan/{org}/{store}/vectors` and `POST /pan/{org}/{store}/score`.
-    let pan = Arc::new(PanClient::new(&cfg.pan_url, DEFAULT_INDEX_NAME));
+    let pan = Arc::new(PanClient::new(&cfg.pan_url, cfg.embeddings.clone()));
     {
         let pan_bg = Arc::clone(&pan);
         let stores_bg = stores.clone();
@@ -80,11 +80,16 @@ async fn run() -> anyhow::Result<()> {
             let start = std::time::Instant::now();
             let pan_stores = pan_bg.refresh_stores(0);
             let total: usize = pan_stores.iter().map(|s| s.count).sum();
+            let configured: Vec<&str> = pan_bg
+                .embeddings()
+                .iter()
+                .map(|e| e.index.as_str())
+                .collect();
             eprintln!(
-                "punctumd: connected to pand ({} {} vectors across {} Pan store(s), zero local vector copy) in {:.2}s",
+                "punctumd: connected to pand ({} images across {} Pan store(s), configured embeddings: [{}], zero local vector copy) in {:.2}s",
                 total,
-                DEFAULT_INDEX_NAME,
                 pan_stores.len(),
+                configured.join(", "),
                 start.elapsed().as_secs_f64()
             );
             for st in &stores_bg {

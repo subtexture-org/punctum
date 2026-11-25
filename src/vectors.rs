@@ -1,12 +1,13 @@
-//! Thin HTTP client for `pand`'s vector & scoring routes.
+//! Thin HTTP client for `pand`'s multi-index vector & scoring routes.
 //!
 //! `punctumd` holds ZERO local vector matrix in memory. All embeddings live once
 //! in `pand` and are accessed on demand via:
-//!   - `GET  /pan/stores` — store inventory, index names, dimensions, counts (~13 ms)
-//!   - `POST /pan/{org}/{store}/vectors` — batch vector fetch by IDs (<= 10k, ~2 ms)
-//!   - `POST /pan/{org}/{store}/score` — in-place linear ensemble scoring with live
-//!     `pan:isRejected` exclusion and top / gray_zone / random slicing (~0.3 s warm)
+//!   - `GET  /pan/stores` — store inventory, available indexes, dims, counts (~13 ms)
+//!   - `POST /pan/{org}/{store}/vectors` — batch vector fetch by IDs & index (~2 ms)
+//!   - `POST /pan/{org}/{store}/score` — in-place multi-index additive linear scoring
+//!     with live `pan:isRejected` exclusion and top / gray_zone / random slicing
 
+use crate::config::{EmbeddingSpec, DEFAULT_PRIMARY_INDEX};
 use half::f16;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -15,7 +16,7 @@ use std::path::PathBuf;
 use std::sync::RwLock;
 use std::time::{Duration, Instant};
 
-pub const DEFAULT_INDEX_NAME: &str = "qwen3-vl-embedding-2b";
+pub const DEFAULT_INDEX_NAME: &str = DEFAULT_PRIMARY_INDEX;
 pub const DEFAULT_DIM: usize = 2048;
 
 #[derive(Clone, Debug)]
@@ -32,12 +33,22 @@ impl PanStoreDir {
 }
 
 #[derive(Clone, Debug)]
+pub struct PanIndexMeta {
+    pub dim: usize,
+    pub count: usize,
+}
+
+#[derive(Clone, Debug)]
 pub struct PanStoreMeta {
     pub org: String,
     pub store: String,
     pub slug: String,
+    /// Primary configured index dimension (for quick summaries).
     pub dim: usize,
+    /// Primary configured index count (for quick summaries).
     pub count: usize,
+    /// Every populated index reported by `pand` for this store (`index_name -> {dim, count}`).
+    pub indexes: HashMap<String, PanIndexMeta>,
 }
 
 #[derive(Serialize)]
@@ -230,7 +241,7 @@ pub fn parse_f16_stream(bytes: &[u8], dim: usize) -> anyhow::Result<Vec<(String,
 
 pub struct PanClient {
     pan_url: String,
-    index_name: String,
+    embeddings: Vec<EmbeddingSpec>,
     client: reqwest::blocking::Client,
     stores_cache: RwLock<(Option<Instant>, Vec<PanStoreMeta>)>,
     /// Last observed `(scored, excluded)` counts per `org/store` from unfiltered `POST /score`.
@@ -238,18 +249,86 @@ pub struct PanClient {
 }
 
 impl PanClient {
-    pub fn new(pan_url: impl Into<String>, index_name: impl Into<String>) -> Self {
+    pub fn new(pan_url: impl Into<String>, embeddings: Vec<EmbeddingSpec>) -> Self {
+        let embeddings = if embeddings.is_empty() {
+            crate::config::default_embeddings()
+        } else {
+            embeddings
+        };
         let client = reqwest::blocking::Client::builder()
             .timeout(Duration::from_secs(60))
             .build()
             .unwrap_or_else(|_| reqwest::blocking::Client::new());
         Self {
             pan_url: pan_url.into().trim_end_matches('/').to_string(),
-            index_name: index_name.into(),
+            embeddings,
             client,
             stores_cache: RwLock::new((None, Vec::new())),
             store_stats: RwLock::new(HashMap::new()),
         }
+    }
+
+    pub fn embeddings(&self) -> &[EmbeddingSpec] {
+        &self.embeddings
+    }
+
+    pub fn primary_index(&self) -> &str {
+        self.embeddings
+            .first()
+            .map(|e| e.index.as_str())
+            .unwrap_or(DEFAULT_INDEX_NAME)
+    }
+
+    pub fn pan_url(&self) -> &str {
+        &self.pan_url
+    }
+
+    pub fn l2_lambda_for(&self, index_name: &str) -> f32 {
+        self.embeddings
+            .iter()
+            .find(|e| e.index == index_name)
+            .and_then(|e| e.l2_lambda)
+            .unwrap_or(0.08)
+    }
+
+    /// Select which configured embedding indexes are active for `st`, respecting
+    /// each `EmbeddingSpec::min_coverage` threshold against the primary index count.
+    pub fn active_indexes_for_store(&self, st: &PanStoreMeta) -> Vec<(String, usize)> {
+        let base_count = st
+            .indexes
+            .get(self.primary_index())
+            .map(|i| i.count)
+            .unwrap_or(st.count);
+
+        let mut active = Vec::new();
+        for spec in &self.embeddings {
+            let Some(info) = st.indexes.get(&spec.index) else {
+                continue;
+            };
+            if info.count == 0 || info.dim == 0 {
+                continue;
+            }
+            let coverage = if base_count == 0 {
+                1.0
+            } else {
+                info.count as f64 / base_count as f64
+            };
+            if coverage >= spec.min_coverage {
+                active.push((spec.index.clone(), info.dim));
+            }
+        }
+        // Fallback: if nothing passed coverage, use any configured index with vectors.
+        if active.is_empty() {
+            for spec in &self.embeddings {
+                if let Some(info) = st.indexes.get(&spec.index) {
+                    if info.count > 0 && info.dim > 0 {
+                        active.push((spec.index.clone(), info.dim));
+                        break;
+                    }
+                }
+            }
+        }
+        active
     }
 
     pub fn last_store_stats(&self, slug: &str) -> Option<(usize, usize)> {
@@ -267,14 +346,6 @@ impl PanClient {
             .read()
             .map(|g| g.clone())
             .unwrap_or_default()
-    }
-
-    pub fn index_name(&self) -> &str {
-        &self.index_name
-    }
-
-    pub fn pan_url(&self) -> &str {
-        &self.pan_url
     }
 
     /// Fetch populated Pan stores from `GET /pan/stores`, throttled by `min_interval_secs`.
@@ -297,21 +368,47 @@ impl PanClient {
             return self.cached_stores();
         };
 
+        let primary = self.primary_index();
         let mut stores = Vec::new();
         for st in rows {
-            let Some(info) = st.indexes.get(&self.index_name) else {
-                continue;
-            };
-            if info.count == 0 {
+            let mut indexes = HashMap::new();
+            for (name, info) in st.indexes {
+                if info.count > 0 && info.dim > 0 {
+                    indexes.insert(
+                        name,
+                        PanIndexMeta {
+                            dim: info.dim,
+                            count: info.count,
+                        },
+                    );
+                }
+            }
+            // Keep store if it has at least one of our configured embeddings populated.
+            let any_configured = self
+                .embeddings
+                .iter()
+                .any(|e| indexes.contains_key(&e.index));
+            if !any_configured {
                 continue;
             }
+            let (dim, count) = indexes
+                .get(primary)
+                .or_else(|| {
+                    self.embeddings
+                        .iter()
+                        .find_map(|e| indexes.get(&e.index))
+                })
+                .map(|i| (i.dim, i.count))
+                .unwrap_or((DEFAULT_DIM, 0));
+
             let slug = format!("{}/{}", st.org, st.store);
             stores.push(PanStoreMeta {
                 org: st.org,
                 store: st.store,
                 slug,
-                dim: if info.dim > 0 { info.dim } else { DEFAULT_DIM },
-                count: info.count,
+                dim,
+                count,
+                indexes,
             });
         }
         stores.sort_by(|a, b| b.count.cmp(&a.count));
@@ -351,9 +448,13 @@ impl PanClient {
             .unwrap_or(false)
     }
 
-    /// Fetch L2-normalized `f32` vectors for a set of canonical Pan image IRIs via
-    /// `POST /pan/{org}/{store}/vectors` (chunked at <= 10,000 IDs per store).
-    pub fn fetch_vectors_by_iris(&self, iris: &[String]) -> HashMap<String, Vec<f32>> {
+    /// Fetch L2-normalized `f32` vectors for a specific `index_name` and set of
+    /// canonical Pan image IRIs via `POST /pan/{org}/{store}/vectors` (chunked <= 10k).
+    pub fn fetch_vectors_for_index(
+        &self,
+        index_name: &str,
+        iris: &[String],
+    ) -> HashMap<String, Vec<f32>> {
         let mut by_store: HashMap<(String, String), Vec<String>> = HashMap::new();
         for iri in iris {
             if let Some((org, store, id)) = parse_pan_image_iri(iri) {
@@ -368,7 +469,7 @@ impl PanClient {
             let url = format!("{}/pan/{org}/{store}/vectors", self.pan_url);
             for chunk in ids.chunks(10_000) {
                 let req = PanVectorsRequest {
-                    index: &self.index_name,
+                    index: index_name,
                     ids: chunk,
                     format: "f16",
                 };
@@ -395,6 +496,19 @@ impl PanClient {
                     out.insert(full_iri, vec_f32);
                 }
             }
+        }
+        out
+    }
+
+    /// Fetch vectors across multiple named indexes in one helper call.
+    pub fn fetch_multi_index_vectors(
+        &self,
+        index_names: &[String],
+        iris: &[String],
+    ) -> HashMap<String, HashMap<String, Vec<f32>>> {
+        let mut out = HashMap::with_capacity(index_names.len());
+        for name in index_names {
+            out.insert(name.clone(), self.fetch_vectors_for_index(name, iris));
         }
         out
     }
