@@ -70,22 +70,25 @@ async fn run() -> anyhow::Result<()> {
         anyhow::bail!("no store opened from Syrinx or ~/.config/pan/config.yml");
     }
 
-    // Open Pan's on-disk `qwen3-vl-embedding-2b` HNSW indexes read-only (`view`),
-    // then hydrate the contiguous `f16` matrix in the background so `:7406` answers immediately.
-    let pool = Arc::new(VectorPool::open(&pan_stores, DEFAULT_INDEX_NAME));
-    let rejected_loaded = pool.load_rejected_from_pan(&cfg.pan_url);
-    eprintln!(
-        "punctumd: vector pool indexed {} images across {} Pan store(s) (dim={}, {} pan:isRejected excluded)",
-        pool.len(),
-        pool.store_indices.len(),
-        pool.dim,
-        rejected_loaded
-    );
+    // Stream Pan's `qwen3-vl-embedding-2b` vectors via `GET /pan/{org}/{store}/embeddings?format=f16`
+    // plus full `pan:isRejected` exclusion set in the background so `:7406` answers immediately
+    // and never touches `.pan/_ignore/hnsw/` files directly.
+    let pool = Arc::new(VectorPool::new(DEFAULT_INDEX_NAME));
     {
         let pool_bg = Arc::clone(&pool);
         let stores_bg = stores.clone();
+        let pan_url_bg = cfg.pan_url.clone();
         std::thread::spawn(move || {
-            pool_bg.hydrate_f16_matrix();
+            let start = std::time::Instant::now();
+            let summary = pool_bg.refresh_if_stale(&pan_url_bg, 0);
+            eprintln!(
+                "punctumd: synced {} {} vectors across {} Pan store(s) ({} pan:isRejected excluded) via pand HTTP in {:.2}s",
+                pool_bg.len(),
+                DEFAULT_INDEX_NAME,
+                pool_bg.pan_store_count(),
+                summary.rejected_count,
+                start.elapsed().as_secs_f64()
+            );
             for st in &stores_bg {
                 let count = st.trials_log.read().map(|l| l.len()).unwrap_or(0);
                 if count >= 3 {

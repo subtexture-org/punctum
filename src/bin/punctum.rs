@@ -2,6 +2,8 @@
 //! matching `horae`'s lifecycle conventions.
 
 use std::fs;
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
 
 fn running_pid() -> Option<u32> {
@@ -28,10 +30,13 @@ fn start() -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     let me = std::env::current_exe().map_err(|e| e.to_string())?;
     let daemon = me.with_file_name("punctumd");
-    let child = Command::new(&daemon)
-        .stdin(Stdio::null())
+    let mut cmd = Command::new(&daemon);
+    cmd.stdin(Stdio::null())
         .stdout(log.try_clone().map_err(|e| e.to_string())?)
-        .stderr(log)
+        .stderr(log);
+    #[cfg(unix)]
+    cmd.process_group(0);
+    let child = cmd
         .spawn()
         .map_err(|e| format!("could not start {}: {e}", daemon.display()))?;
     fs::write(punctum::pid_file(), child.id().to_string()).map_err(|e| e.to_string())?;

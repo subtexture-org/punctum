@@ -184,9 +184,9 @@ async fn health(State(app): State<Shared>) -> Response {
         "vectorPool": {
             "images": app.pool.len(),
             "rejectedImages": app.pool.rejected_count(),
-            "dim": app.pool.dim,
+            "dim": app.pool.dim(),
             "matrixReady": app.pool.is_matrix_ready(),
-            "panStores": app.pool.store_indices.len(),
+            "panStores": app.pool.pan_store_count(),
         },
         "stores": stores,
     }))
@@ -243,6 +243,15 @@ async fn get_queue(
     let limit = q.limit;
 
     let res = tokio::task::spawn_blocking(move || -> QueueResponse {
+        // Lazy throttled freshness check against pand (~13 ms when unchanged;
+        // pulls ?since= delta vectors + full isRejected list when Pan changed).
+        let summary = pool.refresh_if_stale(&pan_url, 15);
+        if summary.vectors_added > 0 {
+            let count = ps.trials_log.read().map(|l| l.len()).unwrap_or(0);
+            if count >= 3 {
+                let _ = ps.retrain_from_pool(&pool);
+            }
+        }
         let allowed_set = set_id
             .as_deref()
             .and_then(|sid| fetch_pan_set_members(&pan_url, pan_store.as_deref(), sid));
@@ -478,10 +487,7 @@ async fn post_reject(
         let full_iri = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
             trimmed.to_string()
         } else {
-            pool.items
-                .iter()
-                .find(|it| it.media_id == media_id)
-                .map(|it| it.image_iri.clone())
+            pool.resolve_media_id_to_iri(media_id)
                 .unwrap_or_else(|| trimmed.to_string())
         };
 

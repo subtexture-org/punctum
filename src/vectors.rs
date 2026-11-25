@@ -1,10 +1,14 @@
-//! Direct read-only vector pool over Pan's on-disk `qwen3-vl-embedding-2b`
-//! `usearch` HNSW indexes (`<repo>/.pan/_ignore/hnsw/qwen3-vl-embedding-2b/`).
+//! HTTP-backed vector pool & freshness sync against `pand`.
 //!
-//! Reading `keymap.json` + mmap'ing `index.usearch` via `usearch::Index::view`
-//! loads 147,604+ image addresses in ~200 ms with zero HTTP stall against `pand`,
-//! and hydrates a contiguous `f16` matrix in the background (~580 MB RAM) so
-//! full-pool probe rescoring runs in ~100 ms on Apple Silicon.
+//! Never opens `.pan/_ignore/hnsw/` files directly (avoiding stale views and
+//! index/keymap rename races). Instead:
+//!   - Startup bulk-loads `GET /pan/{org}/{store}/embeddings?index=...&format=f16`
+//!     and records each store's `X-Pan-Snapshot` cursor and vector count, plus
+//!     the full `pan:isRejected true` exclusion set.
+//!   - Lazy throttled refresh on `/queue` checks `GET /pan/stores` (~13 ms),
+//!     pulls `?since=<X-Pan-Snapshot>&format=f16` only for stores whose count
+//!     changed, and refreshes the full `pan:isRejected true` set (catching both
+//!     external `subtexture-ui` rejects and un-rejects).
 
 use half::f16;
 use serde::Deserialize;
@@ -12,7 +16,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
-use usearch::{Index, IndexOptions, MetricKind, ScalarKind};
+use std::time::{Duration, Instant};
 
 pub const DEFAULT_INDEX_NAME: &str = "qwen3-vl-embedding-2b";
 pub const DEFAULT_DIM: usize = 2048;
@@ -35,37 +39,60 @@ pub struct PoolItem {
     pub image_iri: String,
     pub media_id: String,
     pub pan_store: String,
-    pub store_idx: usize,
-    pub usearch_key: u64,
 }
 
-struct ViewedStore {
-    index: Index,
+#[derive(Clone, Debug, Default)]
+pub struct RefreshSummary {
+    pub stores_checked: usize,
+    pub stores_updated: usize,
+    pub vectors_added: usize,
+    pub rejected_count: usize,
+}
+
+struct PoolState {
     dim: usize,
+    items: Vec<PoolItem>,
+    iri_to_idx: HashMap<String, usize>,
+    store_indices: HashMap<String, Vec<usize>>,
+    /// Contiguous L2-normalized `f16` matrix (`items.len() * dim`).
+    f16_matrix: Vec<f16>,
+    /// Per-store `X-Pan-Snapshot` RFC3339 cursor from last `/embeddings` fetch.
+    store_snapshots: HashMap<String, String>,
+    /// Per-store vector count seen in `GET /pan/stores`.
+    store_counts: HashMap<String, usize>,
+    /// Pan image IRIs marked `pan:isRejected true`.
+    rejected: HashSet<String>,
+    /// Last time `refresh_if_stale` ran.
+    last_refresh: Option<Instant>,
+    /// True once initial startup hydration completes.
+    ready: bool,
 }
-
-// `usearch::Index` is thread-safe for read-only `view` + `get`.
-unsafe impl Send for ViewedStore {}
-unsafe impl Sync for ViewedStore {}
 
 pub struct VectorPool {
-    pub dim: usize,
-    pub items: Vec<PoolItem>,
-    pub iri_to_idx: HashMap<String, usize>,
-    pub store_indices: HashMap<String, Vec<usize>>,
-    viewed: Vec<ViewedStore>,
-    /// Optional contiguous L2-normalized `f16` matrix (`items.len() * dim`),
-    /// populated asynchronously in the background for sub-150ms full-pool scoring.
-    f16_matrix: RwLock<Option<Vec<f16>>>,
-    /// Pan image IRIs marked `pan:isRejected true` — excluded from `/queue` slates
-    /// and purged from taste probe training so broken renders never corrupt aesthetic scores.
-    rejected: RwLock<HashSet<String>>,
+    index_name: String,
+    state: RwLock<PoolState>,
 }
 
 #[derive(Deserialize)]
 struct PanConfigYml {
     #[serde(default)]
     stores: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct PanStoreApiRow {
+    org: String,
+    store: String,
+    #[serde(default)]
+    indexes: HashMap<String, PanIndexInfo>,
+}
+
+#[derive(Deserialize)]
+struct PanIndexInfo {
+    #[serde(default)]
+    dim: usize,
+    #[serde(default)]
+    count: usize,
 }
 
 fn expand_tilde(raw: &str) -> PathBuf {
@@ -77,7 +104,8 @@ fn expand_tilde(raw: &str) -> PathBuf {
     PathBuf::from(raw)
 }
 
-/// Discover Pan store folders from `~/.config/pan/config.yml` (matching `pand`).
+/// Discover soul/store folders from `~/.config/pan/config.yml` (used by `punctumd`
+/// to make sure `7r1pl3f0rc3/goodlux` is mounted as a Punctum store).
 pub fn discover_pan_stores_from_config() -> Vec<PanStoreDir> {
     let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
         return Vec::new();
@@ -95,13 +123,7 @@ pub fn discover_pan_stores_from_config() -> Vec<PanStoreDir> {
         if !path.exists() {
             continue;
         }
-        // `~/.pan` is the standalone `default/default` store; soul folders are `.../<org>/<store>`.
         if path.file_name().and_then(|s| s.to_str()) == Some(".pan") {
-            out.push(PanStoreDir {
-                org: "default".into(),
-                store: "default".into(),
-                root: path,
-            });
             continue;
         }
         let Some(store) = path.file_name().and_then(|s| s.to_str()).map(String::from) else {
@@ -124,100 +146,57 @@ pub fn discover_pan_stores_from_config() -> Vec<PanStoreDir> {
     out
 }
 
-fn hnsw_dir_for_store(store: &PanStoreDir, index_name: &str) -> PathBuf {
-    if store.root.file_name().and_then(|s| s.to_str()) == Some(".pan") {
-        store.root.join("_ignore/hnsw").join(index_name)
-    } else {
-        store.root.join(".pan/_ignore/hnsw").join(index_name)
+/// Parse `pand`'s binary `format=f16` stream:
+/// repeated `[u8 id_len][bare_id UTF-8][dim little-endian f16s]`.
+pub fn parse_f16_stream(bytes: &[u8], dim: usize) -> anyhow::Result<Vec<(String, Vec<f16>)>> {
+    if dim == 0 {
+        anyhow::bail!("dim must be > 0");
     }
+    let vec_bytes = dim * 2;
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    let mut tmp = vec![0.0_f32; dim];
+
+    while pos < bytes.len() {
+        let id_len = bytes[pos] as usize;
+        pos += 1;
+        if pos + id_len + vec_bytes > bytes.len() {
+            anyhow::bail!("truncated f16 embedding record at byte offset {pos}");
+        }
+        let id = std::str::from_utf8(&bytes[pos..pos + id_len])?.to_string();
+        pos += id_len;
+
+        for (i, chunk) in bytes[pos..pos + vec_bytes].chunks_exact(2).enumerate() {
+            let bits = u16::from_le_bytes([chunk[0], chunk[1]]);
+            tmp[i] = f16::from_bits(bits).to_f32();
+        }
+        pos += vec_bytes;
+        l2_normalize_in_place(&mut tmp);
+        let normed: Vec<f16> = tmp.iter().map(|&x| f16::from_f32(x)).collect();
+        out.push((id, normed));
+    }
+    Ok(out)
 }
 
 impl VectorPool {
-    /// Open all Pan stores' `qwen3-vl-embedding-2b` `usearch` indexes read-only (`view`).
-    pub fn open(stores: &[PanStoreDir], index_name: &str) -> Self {
-        let mut items = Vec::new();
-        let mut iri_to_idx = HashMap::new();
-        let mut store_indices: HashMap<String, Vec<usize>> = HashMap::new();
-        let mut viewed = Vec::new();
-        let mut dim = DEFAULT_DIM;
-
-        for st in stores {
-            let dir = hnsw_dir_for_store(st, index_name);
-            let idx_path = dir.join("index.usearch");
-            let map_path = dir.join("keymap.json");
-            if !idx_path.exists() || !map_path.exists() {
-                continue;
-            }
-            let Ok(map_raw) = fs::read_to_string(&map_path) else {
-                continue;
-            };
-            let Ok(keymap): Result<HashMap<String, u64>, _> = serde_json::from_str(&map_raw) else {
-                continue;
-            };
-            if keymap.is_empty() {
-                continue;
-            }
-            let opts = IndexOptions {
-                dimensions: DEFAULT_DIM,
-                metric: MetricKind::Cos,
-                quantization: ScalarKind::F32,
-                connectivity: 16,
-                expansion_add: 128,
-                expansion_search: 64,
-                multi: false,
-            };
-            let Ok(index) = Index::new(&opts) else {
-                continue;
-            };
-            let Some(path_str) = idx_path.to_str() else {
-                continue;
-            };
-            if let Err(e) = index.view(path_str) {
-                eprintln!("punctumd: could not view {}: {e}", idx_path.display());
-                continue;
-            }
-            let store_dim = index.dimensions();
-            if store_dim == 0 {
-                continue;
-            }
-            dim = store_dim;
-            let store_idx = viewed.len();
-            viewed.push(ViewedStore {
-                index,
-                dim: store_dim,
-            });
-            let slug = st.slug();
-            let entry_vec = store_indices.entry(slug.clone()).or_default();
-            for (media_id, key) in keymap {
-                let image_iri = format!(
-                    "https://repolex.ai/{}/{}/pan/Image/{}",
-                    st.org, st.store, media_id
-                );
-                let global_idx = items.len();
-                iri_to_idx.insert(image_iri.clone(), global_idx);
-                entry_vec.push(global_idx);
-                items.push(PoolItem {
-                    image_iri,
-                    media_id,
-                    pan_store: slug.clone(),
-                    store_idx,
-                    usearch_key: key,
-                });
-            }
-        }
-
+    pub fn new(index_name: impl Into<String>) -> Self {
         Self {
-            dim,
-            items,
-            iri_to_idx,
-            store_indices,
-            viewed,
-            f16_matrix: RwLock::new(None),
-            rejected: RwLock::new(HashSet::new()),
+            index_name: index_name.into(),
+            state: RwLock::new(PoolState {
+                dim: DEFAULT_DIM,
+                items: Vec::new(),
+                iri_to_idx: HashMap::new(),
+                store_indices: HashMap::new(),
+                f16_matrix: Vec::new(),
+                store_snapshots: HashMap::new(),
+                store_counts: HashMap::new(),
+                rejected: HashSet::new(),
+                last_refresh: None,
+                ready: false,
+            }),
         }
     }
 
-    /// Build an in-memory synthetic `VectorPool` for unit tests without touching disk.
     #[cfg(test)]
     pub fn from_synthetic(entries: Vec<(String, String, Vec<f32>)>) -> Self {
         let dim = entries.first().map(|e| e.2.len()).unwrap_or(8);
@@ -238,166 +217,111 @@ impl VectorPool {
                 image_iri: iri,
                 media_id,
                 pan_store,
-                store_idx: 0,
-                usearch_key: i as u64,
             });
         }
 
         Self {
-            dim,
-            items,
-            iri_to_idx,
-            store_indices,
-            viewed: Vec::new(),
-            f16_matrix: RwLock::new(Some(matrix)),
-            rejected: RwLock::new(HashSet::new()),
+            index_name: DEFAULT_INDEX_NAME.into(),
+            state: RwLock::new(PoolState {
+                dim,
+                items,
+                iri_to_idx,
+                store_indices,
+                f16_matrix: matrix,
+                store_snapshots: HashMap::new(),
+                store_counts: HashMap::new(),
+                rejected: HashSet::new(),
+                last_refresh: Some(Instant::now()),
+                ready: true,
+            }),
         }
     }
 
+    pub fn len(&self) -> usize {
+        self.state.read().map(|s| s.items.len()).unwrap_or(0)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn dim(&self) -> usize {
+        self.state.read().map(|s| s.dim).unwrap_or(DEFAULT_DIM)
+    }
+
+    pub fn is_matrix_ready(&self) -> bool {
+        self.state.read().map(|s| s.ready).unwrap_or(false)
+    }
+
+    pub fn pan_store_count(&self) -> usize {
+        self.state
+            .read()
+            .map(|s| s.store_indices.len())
+            .unwrap_or(0)
+    }
+
     pub fn is_rejected(&self, iri: &str) -> bool {
-        self.rejected
+        self.state
             .read()
             .ok()
-            .is_some_and(|set| set.contains(iri))
+            .is_some_and(|s| s.rejected.contains(iri))
     }
 
     pub fn mark_rejected(&self, iri: &str) {
-        if let Ok(mut set) = self.rejected.write() {
-            set.insert(iri.to_string());
+        if let Ok(mut s) = self.state.write() {
+            s.rejected.insert(iri.to_string());
         }
     }
 
     pub fn rejected_count(&self) -> usize {
-        self.rejected.read().map(|s| s.len()).unwrap_or(0)
+        self.state.read().map(|s| s.rejected.len()).unwrap_or(0)
     }
 
-    /// Query `pand` SPARQL across every indexed Pan store for `pan:isRejected true`
-    /// and populate `self.rejected`. Fast (~100 ms total across all stores).
-    pub fn load_rejected_from_pan(&self, pan_url: &str) -> usize {
-        let client = reqwest::blocking::Client::new();
-        let base = pan_url.trim_end_matches('/');
-        let query = "PREFIX pan: <https://repolex.ai/ontology/pan/> SELECT ?img WHERE { ?img pan:isRejected true . }";
-        let mut total = 0usize;
-        for slug in self.store_indices.keys() {
-            let url = format!("{base}/pan/{slug}/sparql");
-            let Ok(resp) = client
-                .post(&url)
-                .header("Content-Type", "application/sparql-query")
-                .body(query)
-                .timeout(std::time::Duration::from_secs(10))
-                .send()
-            else {
-                continue;
-            };
-            let Ok(v) = resp.json::<serde_json::Value>() else {
-                continue;
-            };
-            if let Some(bindings) = v.pointer("/results/bindings").and_then(|b| b.as_array()) {
-                if let Ok(mut set) = self.rejected.write() {
-                    for row in bindings {
-                        if let Some(iri) = row.pointer("/img/value").and_then(|s| s.as_str()) {
-                            if set.insert(iri.to_string()) {
-                                total += 1;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        total
+    pub fn resolve_media_id_to_iri(&self, media_id: &str) -> Option<String> {
+        let s = self.state.read().ok()?;
+        s.items
+            .iter()
+            .find(|it| it.media_id == media_id)
+            .map(|it| it.image_iri.clone())
     }
 
-    pub fn len(&self) -> usize {
-        self.items.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.items.is_empty()
-    }
-
-    pub fn is_matrix_ready(&self) -> bool {
-        self.f16_matrix.read().ok().is_some_and(|g| g.is_some())
-    }
-
-    /// Fetch an L2-normalized `f32` vector for item `idx` (from `f16` matrix if hydrated,
-    /// otherwise directly from the mmap'd `usearch::Index`).
     pub fn get_vector(&self, idx: usize) -> Option<Vec<f32>> {
-        if idx >= self.items.len() {
-            return None;
-        }
-        if let Ok(guard) = self.f16_matrix.read() {
-            if let Some(mat) = guard.as_ref() {
-                let start = idx * self.dim;
-                let slice = mat.get(start..start + self.dim)?;
-                return Some(slice.iter().map(|x| x.to_f32()).collect());
-            }
-        }
-        let item = &self.items[idx];
-        let vs = self.viewed.get(item.store_idx)?;
-        let mut buf = vec![0.0_f32; vs.dim];
-        let count = vs.index.get(item.usearch_key, &mut buf).ok()?;
-        if count == 0 {
-            return None;
-        }
-        l2_normalize_in_place(&mut buf);
-        Some(buf)
+        let s = self.state.read().ok()?;
+        let start = idx.checked_mul(s.dim)?;
+        let slice = s.f16_matrix.get(start..start + s.dim)?;
+        Some(slice.iter().map(|x| x.to_f32()).collect())
     }
 
     pub fn get_vector_by_iri(&self, iri: &str) -> Option<Vec<f32>> {
-        let &idx = self.iri_to_idx.get(iri)?;
-        self.get_vector(idx)
+        let s = self.state.read().ok()?;
+        let &idx = s.iri_to_idx.get(iri)?;
+        let start = idx.checked_mul(s.dim)?;
+        let slice = s.f16_matrix.get(start..start + s.dim)?;
+        Some(slice.iter().map(|x| x.to_f32()).collect())
     }
 
-    /// Hydrate the contiguous L2-normalized `f16` matrix once (run in a background thread).
-    pub fn hydrate_f16_matrix(self: &Arc<Self>) {
-        if self.items.is_empty() || self.is_matrix_ready() {
-            return;
-        }
-        let start = std::time::Instant::now();
-        let mut mat = vec![f16::ZERO; self.items.len() * self.dim];
-        let mut buf = vec![0.0_f32; self.dim];
-        let mut ok_count = 0usize;
-        for (i, item) in self.items.iter().enumerate() {
-            let Some(vs) = self.viewed.get(item.store_idx) else {
-                continue;
-            };
-            if vs.dim != self.dim {
-                continue;
-            }
-            if vs.index.get(item.usearch_key, &mut buf).unwrap_or(0) > 0 {
-                l2_normalize_in_place(&mut buf);
-                let dst = &mut mat[i * self.dim..(i + 1) * self.dim];
-                for (d, &s) in dst.iter_mut().zip(buf.iter()) {
-                    *d = f16::from_f32(s);
-                }
-                ok_count += 1;
-            }
-        }
-        if let Ok(mut guard) = self.f16_matrix.write() {
-            *guard = Some(mat);
-        }
-        eprintln!(
-            "punctumd: hydrated {ok_count}/{} {} vectors ({:.1} MB f16) in {:.2}s",
-            self.items.len(),
-            DEFAULT_INDEX_NAME,
-            (self.items.len() * self.dim * 2) as f64 / (1024.0 * 1024.0),
-            start.elapsed().as_secs_f64()
-        );
+    pub fn snapshot_items(&self) -> (usize, Vec<PoolItem>, HashMap<String, Vec<usize>>, HashSet<String>) {
+        let Ok(s) = self.state.read() else {
+            return (DEFAULT_DIM, Vec::new(), HashMap::new(), HashSet::new());
+        };
+        (
+            s.dim,
+            s.items.clone(),
+            s.store_indices.clone(),
+            s.rejected.clone(),
+        )
     }
 
-    /// Dot product of item `idx` against `weights` (`len == self.dim`), using the
-    /// hydrated `f16` matrix when available.
     pub fn dot_all(&self, weights: &[f32]) -> Option<Vec<f32>> {
-        if weights.len() != self.dim {
+        let s = self.state.read().ok()?;
+        if weights.len() != s.dim {
             return None;
         }
-        let guard = self.f16_matrix.read().ok()?;
-        let mat = guard.as_ref()?;
-        let n = self.items.len();
-        let dim = self.dim;
+        let n = s.items.len();
+        let dim = s.dim;
         let mut out = Vec::with_capacity(n);
         for i in 0..n {
-            let row = &mat[i * dim..(i + 1) * dim];
+            let row = &s.f16_matrix[i * dim..(i + 1) * dim];
             let mut acc = 0.0_f32;
             for (&a, &b) in row.iter().zip(weights.iter()) {
                 acc += a.to_f32() * b;
@@ -407,14 +331,181 @@ impl VectorPool {
         Some(out)
     }
 
-    pub fn cosine_between(&self, a: usize, b: usize) -> f32 {
-        let Some(va) = self.get_vector(a) else {
-            return 0.0;
+    /// Lazy, throttled sync against `pand`:
+    ///   1. Checks `GET /pan/stores` (~13 ms) for per-store index counts.
+    ///   2. For any store with a changed count (or initial load), fetches
+    ///      `GET /pan/{org}/{store}/embeddings?index=...[&since=<snapshot>]&format=f16`.
+    ///   3. Refreshes the full `pan:isRejected true` set (~13 ms/store), catching
+    ///      both external `subtexture-ui` rejects and un-rejects.
+    pub fn refresh_if_stale(self: &Arc<Self>, pan_url: &str, min_interval_secs: u64) -> RefreshSummary {
+        {
+            let Ok(s) = self.state.read() else {
+                return RefreshSummary::default();
+            };
+            if min_interval_secs > 0 {
+                if let Some(last) = s.last_refresh {
+                    if last.elapsed() < Duration::from_secs(min_interval_secs) {
+                        return RefreshSummary::default();
+                    }
+                }
+            }
+        }
+
+        let base = pan_url.trim_end_matches('/');
+        let client = reqwest::blocking::Client::builder()
+            .timeout(Duration::from_secs(120))
+            .build()
+            .unwrap_or_else(|_| reqwest::blocking::Client::new());
+
+        let stores_url = format!("{base}/pan/stores");
+        let Ok(resp) = client.get(&stores_url).timeout(Duration::from_secs(10)).send() else {
+            return RefreshSummary::default();
         };
-        let Some(vb) = self.get_vector(b) else {
-            return 0.0;
+        let Ok(pan_stores) = resp.json::<Vec<PanStoreApiRow>>() else {
+            return RefreshSummary::default();
         };
-        dot(&va, &vb)
+
+        let (prev_counts, prev_snapshots): (HashMap<String, usize>, HashMap<String, String>) = {
+            let Ok(s) = self.state.read() else {
+                return RefreshSummary::default();
+            };
+            (s.store_counts.clone(), s.store_snapshots.clone())
+        };
+
+        let mut summary = RefreshSummary {
+            stores_checked: pan_stores.len(),
+            ..Default::default()
+        };
+        let mut active_slugs = Vec::new();
+
+        for st in &pan_stores {
+            let Some(info) = st.indexes.get(&self.index_name) else {
+                continue;
+            };
+            if info.count == 0 {
+                continue;
+            }
+            let slug = format!("{}/{}", st.org, st.store);
+            active_slugs.push(slug.clone());
+
+            let prev_count = prev_counts.get(&slug).copied().unwrap_or(0);
+            if prev_count == info.count && prev_snapshots.contains_key(&slug) {
+                continue;
+            }
+
+            let mut url = format!(
+                "{base}/pan/{}/{}/embeddings?index={}&format=f16",
+                st.org, st.store, self.index_name
+            );
+            if let Some(cursor) = prev_snapshots.get(&slug) {
+                if prev_count > 0 && info.count > prev_count {
+                    let enc = serde_urlencoded::to_string([("since", cursor.as_str())])
+                        .unwrap_or_default();
+                    if !enc.is_empty() {
+                        url.push('&');
+                        url.push_str(&enc);
+                    }
+                }
+            }
+
+            let Ok(er) = client.get(&url).send() else {
+                continue;
+            };
+            if !er.status().is_success() {
+                continue;
+            }
+            let dim = er
+                .headers()
+                .get("x-pan-dim")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(if info.dim > 0 { info.dim } else { DEFAULT_DIM });
+            let snapshot = er
+                .headers()
+                .get("x-pan-snapshot")
+                .and_then(|v| v.to_str().ok())
+                .map(String::from);
+            let Ok(bytes) = er.bytes() else {
+                continue;
+            };
+            let Ok(records) = parse_f16_stream(&bytes, dim) else {
+                continue;
+            };
+
+            if let Ok(mut s) = self.state.write() {
+                if s.items.is_empty() && dim > 0 {
+                    s.dim = dim;
+                }
+                if dim == s.dim {
+                    let mut added = 0usize;
+                    for (media_id, vec_f16) in records {
+                        let image_iri = format!(
+                            "https://repolex.ai/{}/{}/pan/Image/{}",
+                            st.org, st.store, media_id
+                        );
+                        if let Some(&existing_idx) = s.iri_to_idx.get(&image_iri) {
+                            let row_dim = s.dim;
+                            let start = existing_idx * row_dim;
+                            s.f16_matrix[start..start + row_dim].copy_from_slice(&vec_f16);
+                        } else {
+                            let new_idx = s.items.len();
+                            s.iri_to_idx.insert(image_iri.clone(), new_idx);
+                            s.store_indices.entry(slug.clone()).or_default().push(new_idx);
+                            s.f16_matrix.extend_from_slice(&vec_f16);
+                            s.items.push(PoolItem {
+                                image_iri,
+                                media_id,
+                                pan_store: slug.clone(),
+                            });
+                            added += 1;
+                        }
+                    }
+                    summary.vectors_added += added;
+                    summary.stores_updated += 1;
+                    s.store_counts.insert(slug.clone(), info.count);
+                    if let Some(snap) = snapshot {
+                        s.store_snapshots.insert(slug.clone(), snap);
+                    }
+                }
+            }
+        }
+
+        // Refresh full `pan:isRejected true` set (~13 ms/store) to catch both new rejects and un-rejects.
+        let mut fresh_rejected = HashSet::new();
+        let query = "PREFIX pan: <https://repolex.ai/ontology/pan/> SELECT ?img WHERE { ?img pan:isRejected true . }";
+        for slug in &active_slugs {
+            let url = format!("{base}/pan/{slug}/sparql");
+            let Ok(resp) = client
+                .post(&url)
+                .header("Content-Type", "application/sparql-query")
+                .body(query)
+                .timeout(Duration::from_secs(10))
+                .send()
+            else {
+                continue;
+            };
+            let Ok(v) = resp.json::<serde_json::Value>() else {
+                continue;
+            };
+            if let Some(bindings) = v.pointer("/results/bindings").and_then(|b| b.as_array()) {
+                for row in bindings {
+                    if let Some(iri) = row.pointer("/img/value").and_then(|s| s.as_str()) {
+                        fresh_rejected.insert(iri.to_string());
+                    }
+                }
+            }
+        }
+
+        if let Ok(mut s) = self.state.write() {
+            if !active_slugs.is_empty() {
+                s.rejected = fresh_rejected;
+            }
+            summary.rejected_count = s.rejected.len();
+            s.last_refresh = Some(Instant::now());
+            s.ready = true;
+        }
+
+        summary
     }
 }
 
@@ -428,5 +519,26 @@ pub fn l2_normalize_in_place(v: &mut [f32]) {
         for x in v.iter_mut() {
             *x /= norm;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_f16_stream_roundtrip() {
+        let mut buf = Vec::new();
+        let id = "abc12345";
+        buf.push(id.len() as u8);
+        buf.extend_from_slice(id.as_bytes());
+        for v in [3.0_f32, 4.0_f32, 0.0_f32, 0.0_f32] {
+            buf.extend_from_slice(&f16::from_f32(v).to_bits().to_le_bytes());
+        }
+        let parsed = parse_f16_stream(&buf, 4).expect("parse f16");
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].0, "abc12345");
+        assert!((parsed[0].1[0].to_f32() - 0.6).abs() < 1e-2);
+        assert!((parsed[0].1[1].to_f32() - 0.8).abs() < 1e-2);
     }
 }

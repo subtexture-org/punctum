@@ -142,7 +142,7 @@ impl TrainedProbe {
             return None;
         }
 
-        let dim = pool.dim;
+        let dim = pool.dim();
         let l2_reg = 0.05_f32;
         let epochs = 40;
         let lr = 0.15_f32;
@@ -219,7 +219,8 @@ impl TrainedProbe {
     /// Score every image in `pool` using the hydrated `f16` matrix (or direct fallback),
     /// producing `globalScore`, within-squaddie `storePercentile`, and epistemic `uncertainty`.
     pub fn score_pool(&self, pool: &VectorPool) -> HashMap<String, ImageScore> {
-        let n = pool.len();
+        let (_dim, items, _store_indices, _rejected) = pool.snapshot_items();
+        let n = items.len();
         if n == 0 || self.heads.is_empty() {
             return HashMap::new();
         }
@@ -271,7 +272,7 @@ impl TrainedProbe {
                 uncertainty,
             });
             by_store
-                .entry(pool.items[i].pan_store.as_str())
+                .entry(items[i].pan_store.as_str())
                 .or_default()
                 .push((i, mean_p));
         }
@@ -289,7 +290,7 @@ impl TrainedProbe {
         }
 
         let mut out = HashMap::with_capacity(n);
-        for (item, sc) in pool.items.iter().zip(raw_scores.into_iter()) {
+        for (item, sc) in items.iter().zip(raw_scores.into_iter()) {
             out.insert(item.image_iri.clone(), sc);
         }
         out
@@ -312,17 +313,18 @@ pub fn sample_queue(
 ) -> Vec<QueueSlate> {
     let k = format.expected_candidates();
     let limit = limit.clamp(1, 100);
-    if pool.is_empty() {
+    let (_dim, items, store_indices, rejected) = pool.snapshot_items();
+    if items.is_empty() {
         return Vec::new();
     }
 
     let mut eligible: Vec<usize> = match pan_store_filter {
-        Some(slug) => pool.store_indices.get(slug).cloned().unwrap_or_default(),
-        None => (0..pool.len()).collect(),
+        Some(slug) => store_indices.get(slug).cloned().unwrap_or_default(),
+        None => (0..items.len()).collect(),
     };
-    eligible.retain(|&idx| !pool.is_rejected(&pool.items[idx].image_iri));
+    eligible.retain(|&idx| !rejected.contains(&items[idx].image_iri));
     if let Some(set_iris) = allowed_set {
-        eligible.retain(|&idx| set_iris.contains(&pool.items[idx].image_iri));
+        eligible.retain(|&idx| set_iris.contains(&items[idx].image_iri));
     }
     if eligible.len() < k {
         return Vec::new();
@@ -348,7 +350,7 @@ pub fn sample_queue(
     let mut explore_pool: Vec<usize> = Vec::new();
 
     for &idx in &working {
-        let iri = &pool.items[idx].image_iri;
+        let iri = &items[idx].image_iri;
         let is_judged = judged_iris.contains(iri);
         if let Some(sc) = scores.get(iri) {
             if !is_judged && sc.global_score >= 0.38 && sc.global_score <= 0.62 {
@@ -442,7 +444,7 @@ pub fn sample_queue(
             .into_iter()
             .enumerate()
             .map(|(slot_index, idx)| {
-                let iri = pool.items[idx].image_iri.clone();
+                let iri = items[idx].image_iri.clone();
                 let prior_score = scores.get(&iri).map(|s| s.global_score);
                 CandidateSlot {
                     image_id: iri,
@@ -530,9 +532,10 @@ mod tests {
         let pool = VectorPool::from_synthetic(entries);
 
         // Judge only 4 images (2 liked in A, 2 disliked in B), leave the other 8 unjudged.
+        let (_, items, _, _) = pool.snapshot_items();
         let mut trials = Vec::new();
         for &(idx, liked) in &[(0usize, true), (1, true), (6, false), (7, false)] {
-            let iri = pool.items[idx].image_iri.clone();
+            let iri = items[idx].image_iri.clone();
             trials.push(TrialRecord {
                 id: format!("t-{idx}"),
                 axis_id: "punctum".into(),
@@ -562,8 +565,8 @@ mod tests {
         let scores = probe.score_pool(&pool);
 
         // Unjudged neighbor in cluster A (img-02) must outscore unjudged image in cluster B (img-08).
-        let score_unjudged_a = scores[&pool.items[2].image_iri].global_score;
-        let score_unjudged_b = scores[&pool.items[8].image_iri].global_score;
+        let score_unjudged_a = scores[&items[2].image_iri].global_score;
+        let score_unjudged_b = scores[&items[8].image_iri].global_score;
         assert!(
             score_unjudged_a > score_unjudged_b + 0.15,
             "expected generalization: A={score_unjudged_a:.3} vs B={score_unjudged_b:.3}"
@@ -580,7 +583,7 @@ mod tests {
         }
 
         // Marking an image rejected immediately excludes it from future slates.
-        let banned = pool.items[2].image_iri.clone();
+        let banned = items[2].image_iri.clone();
         pool.mark_rejected(&banned);
         let solos = sample_queue(&pool, &scores, &HashSet::new(), TrialFormat::Solo, 20, None, None);
         assert!(
