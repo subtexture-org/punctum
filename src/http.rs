@@ -595,6 +595,7 @@ async fn sparql_get(
     post,
     path = "/punctum/{org}/{store}/sparql",
     tag = "query",
+    description = "Read-only SPARQL 1.2 endpoint over a judge's Punctum Oxigraph store, with virtual `SERVICE punctum:score` joining live in-memory taste scores (`punctum:globalScore`, `punctum:storePercentile`, `punctum:uncertainty`). Prefixes `punctum:`, `subtexture:`, `pan:`, `rdf:`, `rdfs:`, `xsd:` are pre-bound.\n\n**Example 1 — Score for one image IRI (returns empty bindings if unscored or rejected; wrap in OPTIONAL for a fallback):**\n```sparql\nSELECT ?g ?p ?u WHERE {\n  SERVICE punctum:score {\n    <https://repolex.ai/7r1pl3f0rc3/s3lk13/pan/Image/EXAMPLE> punctum:globalScore ?g ;\n      punctum:storePercentile ?p ;\n      punctum:uncertainty ?u .\n  }\n}\n```\n\n**Example 2 — Top 20 highest-scoring images:**\n```sparql\nSELECT ?img ?g ?p ?u WHERE {\n  SERVICE punctum:score {\n    ?img punctum:globalScore ?g ; punctum:storePercentile ?p ; punctum:uncertainty ?u .\n  }\n} ORDER BY DESC(?g) LIMIT 20\n```\n\n**Example 3 — Count recorded trials:**\n```sparql\nSELECT (COUNT(?t) AS ?trials) WHERE { ?t a punctum:Trial }\n```",
     params(
         ("org" = String, Path, description = "the store's org"),
         ("store" = String, Path, description = "the store's username")
