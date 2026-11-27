@@ -580,6 +580,7 @@ impl PunctumStore {
         limit: usize,
         pan_store_filter: Option<&str>,
         set_id: Option<&str>,
+        extra_exclude_ids: &[String],
     ) -> Vec<crate::probe::QueueSlate> {
         let all_stores = pan.refresh_stores(15);
         if all_stores.is_empty() {
@@ -603,7 +604,7 @@ impl PunctumStore {
             return Vec::new();
         }
 
-        let judged = self.judged_iris();
+        let mut judged = self.judged_iris();
         let probes_snap = self.probes.read().ok().map(|g| g.clone()).unwrap_or_default();
         let has_model = !probes_snap.is_empty() && judged.len() >= 5;
         let primary_key = vec![pan.primary_index().to_string()];
@@ -615,6 +616,22 @@ impl PunctumStore {
                     .entry(format!("{org}/{st}"))
                     .or_default()
                     .push(bare_id);
+            }
+        }
+        let mut extra_bare_all_stores: Vec<String> = Vec::new();
+        for raw in extra_exclude_ids {
+            let trimmed = raw.trim().trim_start_matches('<').trim_end_matches('>');
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Some((org, st, bare_id)) = crate::vectors::parse_pan_image_iri(trimmed) {
+                judged.insert(trimmed.to_string());
+                judged_by_store
+                    .entry(format!("{org}/{st}"))
+                    .or_default()
+                    .push(bare_id);
+            } else {
+                extra_bare_all_stores.push(trimmed.to_string());
             }
         }
 
@@ -672,7 +689,10 @@ impl PunctumStore {
                 )
             };
 
-            let exclude_ids = judged_by_store.remove(&st.slug).unwrap_or_default();
+            let mut exclude_ids = judged_by_store.remove(&st.slug).unwrap_or_default();
+            if !extra_bare_all_stores.is_empty() {
+                exclude_ids.extend(extra_bare_all_stores.iter().cloned());
+            }
             let req = crate::vectors::PanScoreRequest {
                 indexes: indexes
                     .iter()
@@ -697,7 +717,7 @@ impl PunctumStore {
             let Ok(resp) = pan.score_store(&st.org, &st.store, &req) else {
                 continue;
             };
-            if set_id.is_none() {
+            if set_id.is_none() && extra_exclude_ids.is_empty() {
                 let curr = (resp.scored, resp.excluded);
                 if pan.last_store_stats(&st.slug) != Some(curr) {
                     pan.record_store_stats(&st.slug, resp.scored, resp.excluded);

@@ -218,6 +218,10 @@ pub struct QueueParams {
     pub pan_store: Option<String>,
     #[serde(default)]
     pub set_id: Option<String>,
+    /// Optional comma-separated list of bare image IDs or canonical Pan image IRIs
+    /// already buffered/shown client-side so `pand` excludes them at the source.
+    #[serde(default)]
+    pub exclude_ids: Option<String>,
 }
 
 fn default_format() -> TrialFormat {
@@ -253,6 +257,16 @@ async fn get_queue(
     let set_id = q.set_id.clone();
     let format = q.format;
     let limit = q.limit;
+    let extra_excludes: Vec<String> = q
+        .exclude_ids
+        .as_deref()
+        .map(|s| {
+            s.split(',')
+                .map(|part| part.trim().to_string())
+                .filter(|part| !part.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
 
     let res = tokio::task::spawn_blocking(move || -> QueueResponse {
         let slates = ps.build_queue_via_pan(
@@ -261,6 +275,7 @@ async fn get_queue(
             limit,
             pan_store.as_deref(),
             set_id.as_deref(),
+            &extra_excludes,
         );
         QueueResponse { slates }
     })
@@ -478,6 +493,7 @@ async fn post_reject(
                 1,
                 req.pan_store.as_deref(),
                 req.set_id.as_deref(),
+                std::slice::from_ref(&full_iri),
             )
             .into_iter()
             .next()
