@@ -9,6 +9,10 @@ use std::path::PathBuf;
 
 pub const DEFAULT_PRIMARY_INDEX: &str = "qwen3-vl-embedding-2b";
 pub const DEFAULT_DINO_INDEX: &str = "dinov3-vith16plus-s512-clsmean";
+pub const DEFAULT_COLOR_LIGHT_INDEX: &str = "color-light-craft-v1";
+pub const DEFAULT_POSE_DEPTH_INDEX: &str = "pose-depth-geo-v1";
+pub const DEFAULT_BUFFALO_PRIMARY_INDEX: &str = "buffalo-l-primary-v1";
+pub const DEFAULT_FACE_AFFECT_INDEX: &str = "face-affect-v1";
 
 /// One named Pan vector index participating in Punctum's additive linear probe.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -24,6 +28,18 @@ pub struct EmbeddingSpec {
     /// Optional per-index L2 regularization override (defaults to `0.08`).
     #[serde(default)]
     pub l2_lambda: Option<f32>,
+    /// When `true`, images missing a vector in this index are still scored with
+    /// zero contribution from this index, and each ensemble head learns a
+    /// `present_bias` added only when the vector is present (for sparse signals
+    /// such as faces or people).
+    #[serde(default)]
+    pub optional: bool,
+    /// When `true`, vectors are stored RAW in `pand` (not L2-normalized);
+    /// `punctumd` fetches them without L2 normalization, standardizes per
+    /// feature during fitting, and folds `(mean, std)` into the exported
+    /// weights and bias before calling `pand` `POST /score`.
+    #[serde(default)]
+    pub raw: bool,
 }
 
 fn default_min_coverage() -> f64 {
@@ -36,11 +52,43 @@ pub fn default_embeddings() -> Vec<EmbeddingSpec> {
             index: DEFAULT_PRIMARY_INDEX.into(),
             min_coverage: 0.0,
             l2_lambda: None,
+            optional: false,
+            raw: false,
         },
         EmbeddingSpec {
             index: DEFAULT_DINO_INDEX.into(),
             min_coverage: 0.80,
             l2_lambda: None,
+            optional: false,
+            raw: false,
+        },
+        EmbeddingSpec {
+            index: DEFAULT_COLOR_LIGHT_INDEX.into(),
+            min_coverage: 0.05,
+            l2_lambda: Some(0.15),
+            optional: true,
+            raw: true,
+        },
+        EmbeddingSpec {
+            index: DEFAULT_POSE_DEPTH_INDEX.into(),
+            min_coverage: 0.05,
+            l2_lambda: Some(0.15),
+            optional: true,
+            raw: true,
+        },
+        EmbeddingSpec {
+            index: DEFAULT_BUFFALO_PRIMARY_INDEX.into(),
+            min_coverage: 0.05,
+            l2_lambda: Some(0.12),
+            optional: true,
+            raw: true,
+        },
+        EmbeddingSpec {
+            index: DEFAULT_FACE_AFFECT_INDEX.into(),
+            min_coverage: 0.01,
+            l2_lambda: Some(0.20),
+            optional: true,
+            raw: true,
         },
     ]
 }

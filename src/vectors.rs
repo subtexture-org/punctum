@@ -51,10 +51,14 @@ pub struct PanStoreMeta {
     pub indexes: HashMap<String, PanIndexMeta>,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct PanIndexHeads {
     pub index: String,
     pub heads: Vec<Vec<f32>>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub optional: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub present_bias: Option<Vec<f32>>,
 }
 
 #[derive(Serialize)]
@@ -210,7 +214,13 @@ pub fn canonical_image_iri(org: &str, store: &str, bare_id: &str) -> String {
 
 /// Parse `pand`'s binary `format=f16` stream:
 /// repeated `[u8 id_len][bare_id UTF-8][dim little-endian f16s]`.
-pub fn parse_f16_stream(bytes: &[u8], dim: usize) -> anyhow::Result<Vec<(String, Vec<f32>)>> {
+/// When `l2_normalize` is `false`, raw feature values are preserved for
+/// per-dimension standardization in `TrainedProbe`.
+pub fn parse_f16_stream(
+    bytes: &[u8],
+    dim: usize,
+    l2_normalize: bool,
+) -> anyhow::Result<Vec<(String, Vec<f32>)>> {
     if dim == 0 {
         anyhow::bail!("dim must be > 0");
     }
@@ -230,10 +240,13 @@ pub fn parse_f16_stream(bytes: &[u8], dim: usize) -> anyhow::Result<Vec<(String,
         let mut vec_f32 = vec![0.0_f32; dim];
         for (i, chunk) in bytes[pos..pos + vec_bytes].chunks_exact(2).enumerate() {
             let bits = u16::from_le_bytes([chunk[0], chunk[1]]);
-            vec_f32[i] = f16::from_bits(bits).to_f32();
+            let v = f16::from_bits(bits).to_f32();
+            vec_f32[i] = if v.is_finite() { v } else { 0.0 };
         }
         pos += vec_bytes;
-        l2_normalize_in_place(&mut vec_f32);
+        if l2_normalize {
+            l2_normalize_in_place(&mut vec_f32);
+        }
         out.push((id, vec_f32));
     }
     Ok(out)
@@ -289,6 +302,22 @@ impl PanClient {
             .find(|e| e.index == index_name)
             .and_then(|e| e.l2_lambda)
             .unwrap_or(0.08)
+    }
+
+    pub fn is_optional(&self, index_name: &str) -> bool {
+        self.embeddings
+            .iter()
+            .find(|e| e.index == index_name)
+            .map(|e| e.optional)
+            .unwrap_or(false)
+    }
+
+    pub fn is_raw(&self, index_name: &str) -> bool {
+        self.embeddings
+            .iter()
+            .find(|e| e.index == index_name)
+            .map(|e| e.raw)
+            .unwrap_or(false)
     }
 
     /// Select which configured embedding indexes are active for `st`, respecting
@@ -513,7 +542,7 @@ impl PanClient {
                 let Ok(bytes) = resp.bytes() else {
                     continue;
                 };
-                let Ok(records) = parse_f16_stream(&bytes, dim) else {
+                let Ok(records) = parse_f16_stream(&bytes, dim, !self.is_raw(index_name)) else {
                     continue;
                 };
                 for (bare_id, vec_f32) in records {
@@ -581,7 +610,7 @@ mod tests {
                 buf.extend_from_slice(&f16::from_f32(x).to_bits().to_le_bytes());
             }
         }
-        let parsed = parse_f16_stream(&buf, dim).expect("parse f16");
+        let parsed = parse_f16_stream(&buf, dim, true).expect("parse f16");
         assert_eq!(parsed.len(), 2);
         assert_eq!(parsed[0].0, "abc123");
         assert!((parsed[0].1[0] - 1.0).abs() < 1e-3);

@@ -452,7 +452,7 @@ impl PunctumStore {
         let mut fitted: HashMap<Vec<String>, crate::probe::TrainedProbe> = HashMap::new();
         let ts = now();
         for idx_set in &distinct_sets {
-            let specs: Vec<(String, usize, f32)> = idx_set
+            let specs: Vec<crate::probe::ProbeIndexSpec> = idx_set
                 .iter()
                 .filter_map(|(name, dim)| {
                     let resolved_dim = if *dim > 0 {
@@ -463,7 +463,13 @@ impl PunctumStore {
                             .and_then(|m| m.values().next().map(|v| v.len()))
                             .unwrap_or(0)
                     };
-                    (resolved_dim > 0).then(|| (name.clone(), resolved_dim, pan.l2_lambda_for(name)))
+                    (resolved_dim > 0).then(|| crate::probe::ProbeIndexSpec {
+                        index: name.clone(),
+                        dim: resolved_dim,
+                        l2_lambda: pan.l2_lambda_for(name),
+                        optional: pan.is_optional(name),
+                        raw: pan.is_raw(name),
+                    })
                 })
                 .collect();
             if specs.len() != idx_set.len() {
@@ -697,6 +703,8 @@ impl PunctumStore {
                     vec![crate::vectors::PanIndexHeads {
                         index: name.clone(),
                         heads: vec![vec![0.0_f32; dim]],
+                        optional: false,
+                        present_bias: None,
                     }],
                     vec![0.0_f32],
                 )
@@ -707,13 +715,7 @@ impl PunctumStore {
                 exclude_ids.extend(extra_bare_all_stores.iter().cloned());
             }
             let req = crate::vectors::PanScoreRequest {
-                indexes: indexes
-                    .iter()
-                    .map(|ih| crate::vectors::PanIndexHeads {
-                        index: ih.index.clone(),
-                        heads: ih.heads.clone(),
-                    })
-                    .collect(),
+                indexes: indexes.clone(),
                 bias: bias.clone(),
                 exclude_rejected: true,
                 exclude_ids,
