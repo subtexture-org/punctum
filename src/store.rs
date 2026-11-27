@@ -454,8 +454,21 @@ impl PunctumStore {
         for idx_set in &distinct_sets {
             let specs: Vec<(String, usize, f32)> = idx_set
                 .iter()
-                .map(|(name, dim)| (name.clone(), *dim, pan.l2_lambda_for(name)))
+                .filter_map(|(name, dim)| {
+                    let resolved_dim = if *dim > 0 {
+                        *dim
+                    } else {
+                        vectors_by_index
+                            .get(name)
+                            .and_then(|m| m.values().next().map(|v| v.len()))
+                            .unwrap_or(0)
+                    };
+                    (resolved_dim > 0).then(|| (name.clone(), resolved_dim, pan.l2_lambda_for(name)))
+                })
                 .collect();
+            if specs.len() != idx_set.len() {
+                continue;
+            }
             if let Some(probe) =
                 crate::probe::TrainedProbe::fit_multi_index(&specs, &vectors_by_index, &trials, ts)
             {

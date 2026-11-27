@@ -305,7 +305,7 @@ impl PanClient {
             let Some(info) = st.indexes.get(&spec.index) else {
                 continue;
             };
-            if info.count == 0 || info.dim == 0 {
+            if info.count == 0 {
                 continue;
             }
             let coverage = if base_count == 0 {
@@ -321,7 +321,7 @@ impl PanClient {
         if active.is_empty() {
             for spec in &self.embeddings {
                 if let Some(info) = st.indexes.get(&spec.index) {
-                    if info.count > 0 && info.dim > 0 {
+                    if info.count > 0 {
                         active.push((spec.index.clone(), info.dim));
                         break;
                     }
@@ -369,15 +369,40 @@ impl PanClient {
         };
 
         let primary = self.primary_index();
+        // `pand` lazily loads vector indexes on first access, so `GET /pan/stores`
+        // may report `dim: 0` with `count > 0` for any index not yet touched since
+        // `pand` restarted. Propagate known non-zero dims across stores (and fall
+        // back to known standard index dims) so unloaded stores remain discoverable.
+        let mut known_dims: HashMap<String, usize> = HashMap::from([
+            ("qwen3-vl-embedding-2b".to_string(), 2048),
+            ("dinov3-vith16plus-s512-clsmean".to_string(), 2560),
+            ("color-light-craft-v1".to_string(), 48),
+            ("pose-depth-geo-v1".to_string(), 48),
+            ("buffalo-l-primary-v1".to_string(), 512),
+            ("face-affect-v1".to_string(), 1290),
+        ]);
+        for st in &rows {
+            for (name, info) in &st.indexes {
+                if info.dim > 0 {
+                    known_dims.insert(name.clone(), info.dim);
+                }
+            }
+        }
+
         let mut stores = Vec::new();
         for st in rows {
             let mut indexes = HashMap::new();
             for (name, info) in st.indexes {
-                if info.count > 0 && info.dim > 0 {
+                if info.count > 0 {
+                    let resolved_dim = if info.dim > 0 {
+                        info.dim
+                    } else {
+                        known_dims.get(&name).copied().unwrap_or(0)
+                    };
                     indexes.insert(
                         name,
                         PanIndexMeta {
-                            dim: info.dim,
+                            dim: resolved_dim,
                             count: info.count,
                         },
                     );
@@ -398,7 +423,7 @@ impl PanClient {
                         .iter()
                         .find_map(|e| indexes.get(&e.index))
                 })
-                .map(|i| (i.dim, i.count))
+                .map(|i| (if i.dim > 0 { i.dim } else { DEFAULT_DIM }, i.count))
                 .unwrap_or((DEFAULT_DIM, 0));
 
             let slug = format!("{}/{}", st.org, st.store);
