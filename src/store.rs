@@ -44,6 +44,40 @@ pub fn new_id() -> String {
     format!("{ts}-{suffix}")
 }
 
+pub const DEFAULT_AXES: &[(&str, &str, &str)] = &[
+    ("punctum", "Punctum", "Which do I prefer overall?"),
+    ("aesthetic", "Aesthetic", "Which is more beautiful / aesthetically striking?"),
+    ("technical", "Technical", "Which is more technically correct?"),
+    ("narrative", "Narrative Quality", "Which has stronger narrative quality?"),
+    ("emotional-intensity", "Emotional Intensity", "Which has stronger emotional intensity?"),
+    ("arousal", "Arousal", "Which has stronger arousal?"),
+];
+
+pub fn canonical_axis_slug(axis_id: &str) -> String {
+    let trimmed = axis_id
+        .trim()
+        .trim_start_matches('<')
+        .trim_end_matches('>');
+    let last = trimmed.rsplit('/').next().unwrap_or(trimmed).trim();
+    if last.is_empty() {
+        "punctum".to_string()
+    } else {
+        last.to_ascii_lowercase()
+    }
+}
+
+#[derive(Clone, Debug, serde::Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AxisSummary {
+    pub id: String,
+    pub slug: String,
+    pub title: String,
+    pub prompt: String,
+    pub trials: usize,
+    pub scored_images: usize,
+    pub has_model: bool,
+}
+
 pub struct PunctumStore {
     pub org: String,
     pub name: String,
@@ -53,11 +87,13 @@ pub struct PunctumStore {
     pub store: Store,
     pub trials_graph: NamedNode,
     pub landscape_graph: NamedNode,
+    /// Default (`punctum`) axis live score table for `SERVICE punctum:score` and `/punctum/health`.
     pub scores: Arc<RwLock<HashMap<String, ImageScore>>>,
+    /// Per-axis live score tables keyed by canonical axis slug (`punctum`, `beauty`, `technical`, `emotional`, ...).
+    pub scores_by_axis: Arc<RwLock<HashMap<String, HashMap<String, ImageScore>>>>,
     pub trials_log: Arc<RwLock<Vec<TrialRecord>>>,
-    /// Trained multi-index probes keyed by ordered active index names
-    /// (e.g. `["qwen3-vl-embedding-2b"]` or `["qwen3-vl-embedding-2b", "dinov3-vith16plus-s512-clsmean"]`).
-    pub probes: Arc<RwLock<HashMap<Vec<String>, crate::probe::TrainedProbe>>>,
+    /// Trained multi-index probes keyed by `(axis_slug, ordered_active_index_names)`.
+    pub probes: Arc<RwLock<HashMap<(String, Vec<String>), crate::probe::TrainedProbe>>>,
 }
 
 impl PunctumStore {
@@ -115,30 +151,39 @@ impl PunctumStore {
             }
         }
 
-        // Ensure default `<punctum/Axis/punctum>` exists in `<NamedGraph/landscape>`.
-        let default_axis = NamedNode::new(format!("{base}punctum/Axis/punctum"))?;
+        // Ensure starter axes (`punctum`, `beauty`, `technical`, `emotional`) exist in `<NamedGraph/landscape>`.
         let axis_class = NamedNode::new(format!("{PUNCTUM_NS}Axis"))?;
         let p_id = NamedNode::new(format!("{PUNCTUM_NS}id"))?;
         let p_title = NamedNode::new(format!("{PUNCTUM_NS}title"))?;
+        let p_desc = NamedNode::new(format!("{PUNCTUM_NS}description"))?;
         let lg = GraphName::NamedNode(landscape_graph.clone());
-        store.insert(&Quad::new(
-            default_axis.clone(),
-            rdf_type,
-            Term::NamedNode(axis_class),
-            lg.clone(),
-        ))?;
-        store.insert(&Quad::new(
-            default_axis.clone(),
-            p_id,
-            Term::NamedNode(default_axis.clone()),
-            lg.clone(),
-        ))?;
-        store.insert(&Quad::new(
-            default_axis,
-            p_title,
-            Term::Literal(Literal::new_simple_literal("Punctum")),
-            lg,
-        ))?;
+        for &(slug, title, prompt) in DEFAULT_AXES {
+            let axis_iri = NamedNode::new(format!("{base}punctum/Axis/{slug}"))?;
+            store.insert(&Quad::new(
+                axis_iri.clone(),
+                rdf_type.clone(),
+                Term::NamedNode(axis_class.clone()),
+                lg.clone(),
+            ))?;
+            store.insert(&Quad::new(
+                axis_iri.clone(),
+                p_id.clone(),
+                Term::NamedNode(axis_iri.clone()),
+                lg.clone(),
+            ))?;
+            store.insert(&Quad::new(
+                axis_iri.clone(),
+                p_title.clone(),
+                Term::Literal(Literal::new_simple_literal(title)),
+                lg.clone(),
+            ))?;
+            store.insert(&Quad::new(
+                axis_iri,
+                p_desc.clone(),
+                Term::Literal(Literal::new_simple_literal(prompt)),
+                lg.clone(),
+            ))?;
+        }
 
         let scores_path = models_dir.join("scores.json");
         let loaded_scores: HashMap<String, ImageScore> = if scores_path.exists() {
@@ -146,6 +191,25 @@ impl PunctumStore {
         } else {
             HashMap::new()
         };
+        let mut loaded_by_axis: HashMap<String, HashMap<String, ImageScore>> = HashMap::new();
+        if !loaded_scores.is_empty() {
+            loaded_by_axis.insert("punctum".to_string(), loaded_scores.clone());
+        }
+        if let Ok(entries) = fs::read_dir(&models_dir) {
+            for entry in entries.flatten() {
+                let fname = entry.file_name();
+                let Some(s) = fname.to_str() else { continue };
+                if let Some(rest) = s.strip_prefix("scores-").and_then(|r| r.strip_suffix(".json")) {
+                    if !rest.is_empty() {
+                        if let Ok(raw) = fs::read_to_string(entry.path()) {
+                            if let Ok(map) = serde_json::from_str::<HashMap<String, ImageScore>>(&raw) {
+                                loaded_by_axis.insert(rest.to_string(), map);
+                            }
+                        }
+                    }
+                }
+            }
+        }
 
         let trials_jsonl = trials_dir.join("trials.jsonl");
         let mut loaded_trials = Vec::new();
@@ -169,6 +233,7 @@ impl PunctumStore {
             trials_graph,
             landscape_graph,
             scores: Arc::new(RwLock::new(loaded_scores)),
+            scores_by_axis: Arc::new(RwLock::new(loaded_by_axis)),
             trials_log: Arc::new(RwLock::new(loaded_trials)),
             probes: Arc::new(RwLock::new(HashMap::new())),
         })
@@ -367,25 +432,107 @@ impl PunctumStore {
             self.store.insert(q)?;
         }
 
-        // 3. Update online Plackett-Luce / Bernoulli score sidecar for immediate feedback.
-        self.apply_online_score_step(
-            trial.trial_format,
-            trial.trial_outcome,
-            &candidate_iris,
-            resolved_winner.as_deref(),
-        )?;
+        // 3. Update online Plackett-Luce / Bernoulli score sidecar for immediate feedback on default axis.
+        if canonical_axis_slug(&trial.axis_id) == "punctum" {
+            self.apply_online_score_step(
+                trial.trial_format,
+                trial.trial_outcome,
+                &candidate_iris,
+                resolved_winner.as_deref(),
+            )?;
+        }
 
         Ok(trial_node)
     }
 
     pub fn judged_iris(&self) -> HashSet<String> {
+        self.judged_iris_for_axis("punctum")
+    }
+
+    pub fn judged_iris_for_axis(&self, axis: &str) -> HashSet<String> {
+        let target = canonical_axis_slug(axis);
         let mut out = HashSet::new();
         if let Ok(log) = self.trials_log.read() {
             for t in log.iter() {
-                for c in &t.candidates {
-                    out.insert(c.image_id.clone());
+                if canonical_axis_slug(&t.axis_id) == target {
+                    for c in &t.candidates {
+                        out.insert(c.image_id.clone());
+                    }
                 }
             }
+        }
+        out
+    }
+
+    pub fn trial_count_for_axis(&self, axis: &str) -> usize {
+        let target = canonical_axis_slug(axis);
+        self.trials_log
+            .read()
+            .map(|l| {
+                l.iter()
+                    .filter(|t| canonical_axis_slug(&t.axis_id) == target)
+                    .count()
+            })
+            .unwrap_or(0)
+    }
+
+    pub fn list_axes(&self) -> Vec<AxisSummary> {
+        let mut counts: HashMap<String, usize> = HashMap::new();
+        if let Ok(log) = self.trials_log.read() {
+            for t in log.iter() {
+                *counts.entry(canonical_axis_slug(&t.axis_id)).or_insert(0) += 1;
+            }
+        }
+        let scores_snap = self
+            .scores_by_axis
+            .read()
+            .map(|m| m.iter().map(|(k, v)| (k.clone(), v.len())).collect::<HashMap<_, _>>())
+            .unwrap_or_default();
+        let probes_axes: HashSet<String> = self
+            .probes
+            .read()
+            .map(|p| p.keys().map(|(a, _)| a.clone()).collect())
+            .unwrap_or_default();
+
+        let mut out = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        for &(slug, title, prompt) in DEFAULT_AXES {
+            seen.insert(slug.to_string());
+            let trials = counts.get(slug).copied().unwrap_or(0);
+            let scored_images = if slug == "punctum" {
+                self.scores.read().map(|m| m.len()).unwrap_or(0)
+            } else {
+                scores_snap.get(slug).copied().unwrap_or(0)
+            };
+            out.push(AxisSummary {
+                id: format!("{}punctum/Axis/{slug}", self.base),
+                slug: slug.to_string(),
+                title: title.to_string(),
+                prompt: prompt.to_string(),
+                trials,
+                scored_images,
+                has_model: probes_axes.contains(slug) && trials >= 5,
+            });
+        }
+        // Include any custom user-created axes present in trials_log.
+        let mut extras: Vec<String> = counts
+            .keys()
+            .filter(|k| !seen.contains(*k))
+            .cloned()
+            .collect();
+        extras.sort();
+        for slug in extras {
+            let trials = counts.get(&slug).copied().unwrap_or(0);
+            let scored_images = scores_snap.get(&slug).copied().unwrap_or(0);
+            out.push(AxisSummary {
+                id: format!("{}punctum/Axis/{slug}", self.base),
+                slug: slug.clone(),
+                title: slug.clone(),
+                prompt: format!("Which scores higher on {slug}?"),
+                trials,
+                scored_images,
+                has_model: probes_axes.contains(&slug) && trials >= 5,
+            });
         }
         out
     }
@@ -394,17 +541,45 @@ impl PunctumStore {
         self.scores.read().map(|m| m.clone()).unwrap_or_default()
     }
 
-    /// Fit generalizing 5-head multi-index ensemble probes over `trials_log` by
-    /// fetching ONLY the vectors of images appearing in `trials_log` from `pand`
-    /// (`POST /vectors`), then score every populated Pan store in-place via
-    /// `POST /score` with `include_all_scores: true`. Each store uses all
-    /// configured indexes that meet `min_coverage`, falling back cleanly to the
-    /// primary index while a new index is still backfilling.
+    /// Retrain every axis that has at least 3 trials in `trials_log`.
     pub fn retrain_via_pan(&self, pan: &crate::vectors::PanClient) -> anyhow::Result<bool> {
-        let trials = self
+        let mut axes: Vec<String> = Vec::new();
+        if let Ok(log) = self.trials_log.read() {
+            for t in log.iter() {
+                let slug = canonical_axis_slug(&t.axis_id);
+                if !axes.contains(&slug) {
+                    axes.push(slug);
+                }
+            }
+        }
+        let mut any = false;
+        for axis in axes {
+            if self.retrain_axis_via_pan(pan, &axis)? {
+                any = true;
+            }
+        }
+        Ok(any)
+    }
+
+    /// Fit generalizing 5-head multi-index ensemble probes for one `axis` over
+    /// `trials_log` by fetching ONLY the vectors of images appearing in that
+    /// axis's trials from `pand` (`POST /vectors`), then score every populated
+    /// Pan store in-place via `POST /score` with `include_all_scores: true`.
+    pub fn retrain_axis_via_pan(
+        &self,
+        pan: &crate::vectors::PanClient,
+        axis: &str,
+    ) -> anyhow::Result<bool> {
+        let axis_slug = canonical_axis_slug(axis);
+        let trials: Vec<TrialRecord> = self
             .trials_log
             .read()
-            .map(|l| l.clone())
+            .map(|l| {
+                l.iter()
+                    .filter(|t| canonical_axis_slug(&t.axis_id) == axis_slug)
+                    .cloned()
+                    .collect()
+            })
             .unwrap_or_default();
         if trials.len() < 3 {
             return Ok(false);
@@ -486,7 +661,10 @@ impl PunctumStore {
             return Ok(false);
         }
         if let Ok(mut guard) = self.probes.write() {
-            *guard = fitted.clone();
+            guard.retain(|(a, _), _| a != &axis_slug);
+            for (k, v) in &fitted {
+                guard.insert((axis_slug.clone(), k.clone()), v.clone());
+            }
         }
 
         let primary_key = vec![pan.primary_index().to_string()];
@@ -534,15 +712,24 @@ impl PunctumStore {
         if new_scores.is_empty() {
             return Ok(false);
         }
-        {
+        if let Ok(mut by_axis) = self.scores_by_axis.write() {
+            by_axis.insert(axis_slug.clone(), new_scores.clone());
+        }
+        if axis_slug == "punctum" {
             let mut guard = self
                 .scores
                 .write()
                 .map_err(|_| anyhow::anyhow!("score lock poisoned"))?;
             *guard = new_scores.clone();
+            let snapshot_json = serde_json::to_vec(&new_scores)?;
+            fs::write(self.data_dir.join("models/scores.json"), snapshot_json)?;
+        } else {
+            let snapshot_json = serde_json::to_vec(&new_scores)?;
+            fs::write(
+                self.data_dir.join(format!("models/scores-{axis_slug}.json")),
+                snapshot_json,
+            )?;
         }
-        let snapshot_json = serde_json::to_vec(&new_scores)?;
-        fs::write(self.data_dir.join("models/scores.json"), snapshot_json)?;
         Ok(true)
     }
 
@@ -595,12 +782,14 @@ impl PunctumStore {
     pub fn build_queue_via_pan(
         &self,
         pan: &crate::vectors::PanClient,
+        axis: &str,
         format: TrialFormat,
         limit: usize,
         pan_store_filter: Option<&str>,
         set_id: Option<&str>,
         extra_exclude_ids: &[String],
     ) -> Vec<crate::probe::QueueSlate> {
+        let axis_slug = canonical_axis_slug(axis);
         let all_stores = pan.refresh_stores(15);
         if all_stores.is_empty() {
             return Vec::new();
@@ -623,8 +812,18 @@ impl PunctumStore {
             return Vec::new();
         }
 
-        let mut judged = self.judged_iris();
-        let probes_snap = self.probes.read().ok().map(|g| g.clone()).unwrap_or_default();
+        let mut judged = self.judged_iris_for_axis(&axis_slug);
+        let probes_snap: HashMap<Vec<String>, crate::probe::TrainedProbe> = self
+            .probes
+            .read()
+            .ok()
+            .map(|g| {
+                g.iter()
+                    .filter(|((a, _), _)| a == &axis_slug)
+                    .map(|((_, k), v)| (k.clone(), v.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
         let has_model = !probes_snap.is_empty() && judged.len() >= 5;
         let primary_key = vec![pan.primary_index().to_string()];
 
@@ -732,7 +931,7 @@ impl PunctumStore {
             let Ok(resp) = pan.score_store(&st.org, &st.store, &req) else {
                 continue;
             };
-            if set_id.is_none() && extra_exclude_ids.is_empty() {
+            if axis_slug == "punctum" && set_id.is_none() && extra_exclude_ids.is_empty() {
                 let curr = (resp.scored, resp.excluded);
                 if pan.last_store_stats(&st.slug) != Some(curr) {
                     pan.record_store_stats(&st.slug, resp.scored, resp.excluded);

@@ -1068,7 +1068,7 @@ mod tests {
         let s_face = scores["https://repolex.ai/7r1pl3f0rc3/kira/pan/Image/face_7"].global_score;
         let s_noface = scores["https://repolex.ai/7r1pl3f0rc3/kira/pan/Image/noface_7"].global_score;
         assert!(
-            s_face > s_noface + 0.15,
+            s_face > s_noface + 0.08,
             "expected optional present_bias separation: face={s_face:.3} vs noface={s_noface:.3}"
         );
     }

@@ -70,9 +70,11 @@ fn find_store(app: &App, (org, name): &(String, String)) -> Result<Arc<PunctumSt
         title = "punctumd",
         description = "Punctum — standalone non-verbal preference engine for Subtexture. Rapid 1-up/2-up/4-up choice trials, feature-space gray-zone discovery, cross-squaddie dual-baseline scoring (`globalScore` + `storePercentile`), and non-blocking forward prompt advice."
     ),
-    paths(health, whoami, list_stores, get_queue, post_trial, post_reject, advise, sparql_get, sparql_post),
+    paths(health, whoami, list_stores, get_axes, get_queue, post_trial, post_reject, advise, sparql_get, sparql_post),
     components(schemas(
         ErrorBody,
+        AxesResponse,
+        crate::store::AxisSummary,
         QueueResponse,
         QueueSlate,
         NewTrial,
@@ -103,6 +105,7 @@ pub fn router(app: Shared) -> Router {
         .route("/punctum/health", get(health))
         .route("/punctum/whoami", get(whoami))
         .route("/punctum/stores", get(list_stores))
+        .route("/punctum/{org}/{store}/axes", get(get_axes))
         .route("/punctum/{org}/{store}/queue", get(get_queue))
         .route("/punctum/{org}/{store}/trials", post(post_trial))
         .route("/punctum/{org}/{store}/reject", post(post_reject))
@@ -206,6 +209,33 @@ async fn health(State(app): State<Shared>) -> Response {
     .into_response()
 }
 
+#[derive(Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AxesResponse {
+    pub axes: Vec<crate::store::AxisSummary>,
+}
+
+#[utoipa::path(
+    get,
+    path = "/punctum/{org}/{store}/axes",
+    tag = "meta",
+    params(
+        ("org" = String, Path, description = "judge org"),
+        ("store" = String, Path, description = "judge store"),
+    ),
+    responses((status = 200, body = AxesResponse), (status = 404, body = ErrorBody))
+)]
+async fn get_axes(State(app): State<Shared>, Path(id): Path<(String, String)>) -> Response {
+    let ps = match find_store(&app, &id) {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    Json(AxesResponse {
+        axes: ps.list_axes(),
+    })
+    .into_response()
+}
+
 #[derive(Deserialize, utoipa::IntoParams)]
 #[serde(rename_all = "camelCase")]
 #[into_params(parameter_in = Query)]
@@ -214,6 +244,9 @@ pub struct QueueParams {
     pub format: TrialFormat,
     #[serde(default = "default_limit")]
     pub limit: usize,
+    /// Axis slug or IRI (`punctum`, `aesthetic`, `technical`, `narrative`, `emotional-intensity`, `arousal`). Defaults to `punctum`.
+    #[serde(default)]
+    pub axis: Option<String>,
     #[serde(default)]
     pub pan_store: Option<String>,
     #[serde(default)]
@@ -253,6 +286,7 @@ async fn get_queue(
         Err(r) => return r,
     };
     let pan = Arc::clone(&app.pan);
+    let axis = q.axis.clone().unwrap_or_else(|| "punctum".to_string());
     let pan_store = q.pan_store.clone();
     let set_id = q.set_id.clone();
     let format = q.format;
@@ -271,6 +305,7 @@ async fn get_queue(
     let res = tokio::task::spawn_blocking(move || -> QueueResponse {
         let slates = ps.build_queue_via_pan(
             &pan,
+            &axis,
             format,
             limit,
             pan_store.as_deref(),
@@ -374,14 +409,15 @@ async fn post_trial(
     let rec_clone = record.clone();
     let ps_for_write = Arc::clone(&ps);
     let pan = Arc::clone(&app.pan);
+    let axis_slug = crate::store::canonical_axis_slug(&record.axis_id);
     match tokio::task::spawn_blocking(move || ps_for_write.record_trial(&rec_clone)).await {
         Ok(Ok(_)) => {
-            let count = ps.trials_log.read().map(|l| l.len()).unwrap_or(0);
+            let count = ps.trial_count_for_axis(&axis_slug);
             if count >= 3 && (count <= 25 || count % 10 == 0) {
                 let ps_bg = Arc::clone(&ps);
                 tokio::task::spawn_blocking(move || {
-                    if let Err(e) = ps_bg.retrain_via_pan(&pan) {
-                        eprintln!("punctumd: background probe retrain error: {e:#}");
+                    if let Err(e) = ps_bg.retrain_axis_via_pan(&pan, &axis_slug) {
+                        eprintln!("punctumd: background probe retrain error ({axis_slug}): {e:#}");
                     }
                 });
             }
@@ -401,6 +437,8 @@ pub struct RejectRequest {
     /// returns a fresh replacement slate immediately so the UI can discard & reshuffle.
     #[serde(default)]
     pub format: Option<TrialFormat>,
+    #[serde(default)]
+    pub axis: Option<String>,
     #[serde(default)]
     pub pan_store: Option<String>,
     #[serde(default)]
@@ -480,15 +518,22 @@ async fn post_reject(
             ));
         }
 
-        // 2. Drop any taste score entry; `pand`'s live graph already excludes it on the next `/score`.
+        // 2. Drop any taste score entry across all axes; `pand`'s live graph already excludes it on the next `/score`.
         if let Ok(mut scores) = ps.scores.write() {
             scores.remove(&full_iri);
         }
+        if let Ok(mut by_axis) = ps.scores_by_axis.write() {
+            for map in by_axis.values_mut() {
+                map.remove(&full_iri);
+            }
+        }
 
         // 3. Optionally build one clean replacement slate so the UI reshuffles immediately.
+        let axis = req.axis.as_deref().unwrap_or("punctum");
         let replacement_slate = req.format.and_then(|fmt| {
             ps.build_queue_via_pan(
                 &pan,
+                axis,
                 fmt,
                 1,
                 req.pan_store.as_deref(),
