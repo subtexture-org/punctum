@@ -66,6 +66,25 @@ pub fn canonical_axis_slug(axis_id: &str) -> String {
     }
 }
 
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AxisRescoreRecord {
+    pub last_full_rescore_at: String,
+    pub trials_at_last_rescore: usize,
+    pub scored_images: usize,
+    pub pan_stores_scored: usize,
+}
+
+pub fn next_rescore_at_trial(count: usize) -> usize {
+    if count < 3 {
+        3
+    } else if count < 25 {
+        count + 1
+    } else {
+        ((count / 10) + 1) * 10
+    }
+}
+
 #[derive(Clone, Debug, serde::Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct AxisSummary {
@@ -76,6 +95,25 @@ pub struct AxisSummary {
     pub trials: usize,
     pub scored_images: usize,
     pub has_model: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_full_rescore_at: Option<String>,
+}
+
+#[derive(Clone, Debug, serde::Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AxisStatus {
+    pub slug: String,
+    pub title: String,
+    pub trials: usize,
+    pub scored_images: usize,
+    pub has_model: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_full_rescore_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trials_at_last_rescore: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pan_stores_scored: Option<usize>,
+    pub next_rescore_at_trial: usize,
 }
 
 pub struct PunctumStore {
@@ -94,6 +132,8 @@ pub struct PunctumStore {
     pub trials_log: Arc<RwLock<Vec<TrialRecord>>>,
     /// Trained multi-index probes keyed by `(axis_slug, ordered_active_index_names)`.
     pub probes: Arc<RwLock<HashMap<(String, Vec<String>), crate::probe::TrainedProbe>>>,
+    /// Persisted full-database rescore metadata per axis (`models/rescore-status.json`).
+    pub rescore_status: Arc<RwLock<HashMap<String, AxisRescoreRecord>>>,
 }
 
 impl PunctumStore {
@@ -223,6 +263,43 @@ impl PunctumStore {
             }
         }
 
+        let rescore_status_path = models_dir.join("rescore-status.json");
+        let mut loaded_rescore_status: HashMap<String, AxisRescoreRecord> =
+            if rescore_status_path.exists() {
+                fs::read_to_string(&rescore_status_path)
+                    .ok()
+                    .and_then(|s| serde_json::from_str(&s).ok())
+                    .unwrap_or_default()
+            } else {
+                HashMap::new()
+            };
+        // Seed timestamp from cached score file mtime if rescore-status.json doesn't have an axis yet.
+        for (axis_slug, scores_map) in &loaded_by_axis {
+            if !scores_map.is_empty() && !loaded_rescore_status.contains_key(axis_slug) {
+                let path = if axis_slug == "punctum" {
+                    models_dir.join("scores.json")
+                } else {
+                    models_dir.join(format!("scores-{axis_slug}.json"))
+                };
+                if let Ok(mtime) = fs::metadata(&path).and_then(|m| m.modified()) {
+                    let dt: chrono::DateTime<chrono::Utc> = mtime.into();
+                    let trials_cnt = loaded_trials
+                        .iter()
+                        .filter(|t| canonical_axis_slug(&t.axis_id) == *axis_slug)
+                        .count();
+                    loaded_rescore_status.insert(
+                        axis_slug.clone(),
+                        AxisRescoreRecord {
+                            last_full_rescore_at: dt.to_rfc3339(),
+                            trials_at_last_rescore: trials_cnt,
+                            scored_images: scores_map.len(),
+                            pan_stores_scored: 0,
+                        },
+                    );
+                }
+            }
+        }
+
         Ok(Self {
             org,
             name,
@@ -236,6 +313,7 @@ impl PunctumStore {
             scores_by_axis: Arc::new(RwLock::new(loaded_by_axis)),
             trials_log: Arc::new(RwLock::new(loaded_trials)),
             probes: Arc::new(RwLock::new(HashMap::new())),
+            rescore_status: Arc::new(RwLock::new(loaded_rescore_status)),
         })
     }
 
@@ -476,6 +554,53 @@ impl PunctumStore {
             .unwrap_or(0)
     }
 
+    pub fn is_known_axis(&self, axis: &str) -> bool {
+        let slug = canonical_axis_slug(axis);
+        if DEFAULT_AXES.iter().any(|(s, _, _)| *s == slug) {
+            return true;
+        }
+        self.trials_log
+            .read()
+            .map(|l| l.iter().any(|t| canonical_axis_slug(&t.axis_id) == slug))
+            .unwrap_or(false)
+    }
+
+    pub fn known_axis_slugs(&self) -> Vec<String> {
+        self.list_axes().into_iter().map(|a| a.slug).collect()
+    }
+
+    pub fn status_snapshot(&self) -> (Option<String>, Vec<AxisStatus>) {
+        let summaries = self.list_axes();
+        let status_map = self
+            .rescore_status
+            .read()
+            .map(|m| m.clone())
+            .unwrap_or_default();
+        let mut overall_last: Option<String> = None;
+        let mut axes = Vec::with_capacity(summaries.len());
+        for a in summaries {
+            let rec = status_map.get(&a.slug);
+            let last_at = rec.map(|r| r.last_full_rescore_at.clone());
+            if let Some(ref ts) = last_at {
+                if overall_last.as_ref().is_none_or(|cur| ts > cur) {
+                    overall_last = Some(ts.clone());
+                }
+            }
+            axes.push(AxisStatus {
+                slug: a.slug,
+                title: a.title,
+                trials: a.trials,
+                scored_images: a.scored_images,
+                has_model: a.has_model,
+                last_full_rescore_at: last_at,
+                trials_at_last_rescore: rec.map(|r| r.trials_at_last_rescore),
+                pan_stores_scored: rec.filter(|r| r.pan_stores_scored > 0).map(|r| r.pan_stores_scored),
+                next_rescore_at_trial: next_rescore_at_trial(a.trials),
+            });
+        }
+        (overall_last, axes)
+    }
+
     pub fn list_axes(&self) -> Vec<AxisSummary> {
         let mut counts: HashMap<String, usize> = HashMap::new();
         if let Ok(log) = self.trials_log.read() {
@@ -492,6 +617,15 @@ impl PunctumStore {
             .probes
             .read()
             .map(|p| p.keys().map(|(a, _)| a.clone()).collect())
+            .unwrap_or_default();
+        let rescore_snap = self
+            .rescore_status
+            .read()
+            .map(|m| {
+                m.iter()
+                    .map(|(k, v)| (k.clone(), v.last_full_rescore_at.clone()))
+                    .collect::<HashMap<_, _>>()
+            })
             .unwrap_or_default();
 
         let mut out = Vec::new();
@@ -512,6 +646,7 @@ impl PunctumStore {
                 trials,
                 scored_images,
                 has_model: probes_axes.contains(slug) && trials >= 5,
+                last_full_rescore_at: rescore_snap.get(slug).cloned(),
             });
         }
         // Include any custom user-created axes present in trials_log.
@@ -532,6 +667,7 @@ impl PunctumStore {
                 trials,
                 scored_images,
                 has_model: probes_axes.contains(&slug) && trials >= 5,
+                last_full_rescore_at: rescore_snap.get(&slug).cloned(),
             });
         }
         out
@@ -669,6 +805,7 @@ impl PunctumStore {
 
         let primary_key = vec![pan.primary_index().to_string()];
         let mut new_scores: HashMap<String, ImageScore> = HashMap::new();
+        let mut pan_stores_scored: usize = 0;
 
         for st in &pan_stores {
             let active = pan.active_indexes_for_store(st);
@@ -695,6 +832,9 @@ impl PunctumStore {
             };
             pan.record_store_stats(&st.slug, resp.scored, resp.excluded);
             if let Some(all_rows) = resp.all {
+                if !all_rows.is_empty() {
+                    pan_stores_scored += 1;
+                }
                 for row in all_rows {
                     let iri = crate::vectors::canonical_image_iri(&st.org, &st.store, &row.id);
                     new_scores.insert(
@@ -729,6 +869,21 @@ impl PunctumStore {
                 self.data_dir.join(format!("models/scores-{axis_slug}.json")),
                 snapshot_json,
             )?;
+        }
+        let finished_at = now().to_rfc3339();
+        if let Ok(mut status) = self.rescore_status.write() {
+            status.insert(
+                axis_slug.clone(),
+                AxisRescoreRecord {
+                    last_full_rescore_at: finished_at,
+                    trials_at_last_rescore: trials.len(),
+                    scored_images: new_scores.len(),
+                    pan_stores_scored,
+                },
+            );
+            if let Ok(bytes) = serde_json::to_vec_pretty(&*status) {
+                let _ = fs::write(self.data_dir.join("models/rescore-status.json"), bytes);
+            }
         }
         Ok(true)
     }

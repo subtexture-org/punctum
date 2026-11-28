@@ -64,17 +64,36 @@ fn find_store(app: &App, (org, name): &(String, String)) -> Result<Arc<PunctumSt
         })
 }
 
+fn validate_axis(ps: &PunctumStore, raw: Option<&str>) -> Result<String, Response> {
+    let slug = match raw {
+        Some(s) if !s.trim().is_empty() => crate::store::canonical_axis_slug(s),
+        _ => "punctum".to_string(),
+    };
+    if !ps.is_known_axis(&slug) {
+        let valid = ps.known_axis_slugs().join(", ");
+        return Err(error(
+            StatusCode::BAD_REQUEST,
+            format!("unknown axis '{slug}'; valid axes: {valid}"),
+        ));
+    }
+    Ok(slug)
+}
+
 #[derive(utoipa::OpenApi)]
 #[openapi(
     info(
         title = "punctumd",
         description = "Punctum — standalone non-verbal preference engine for Subtexture. Rapid 1-up/2-up/4-up choice trials, feature-space gray-zone discovery, cross-squaddie dual-baseline scoring (`globalScore` + `storePercentile`), and non-blocking forward prompt advice."
     ),
-    paths(health, whoami, list_stores, get_axes, get_queue, post_trial, post_reject, advise, sparql_get, sparql_post),
+    paths(health, whoami, list_stores, get_axes, get_status, post_rescore, get_queue, post_trial, post_reject, advise, sparql_get, sparql_post),
     components(schemas(
         ErrorBody,
         AxesResponse,
         crate::store::AxisSummary,
+        StatusResponse,
+        crate::store::AxisStatus,
+        RescoreRequest,
+        RescoreResponse,
         QueueResponse,
         QueueSlate,
         NewTrial,
@@ -90,7 +109,7 @@ fn find_store(app: &App, (org, name): &(String, String)) -> Result<Arc<PunctumSt
         ContrastiveHints
     )),
     tags(
-        (name = "meta", description = "Daemon health, caller identity, and store roster"),
+        (name = "meta", description = "Daemon health, caller identity, store roster, and rescore status"),
         (name = "queue", description = "Active 60/20/20 + MMR trial slate queue"),
         (name = "trials", description = "Record non-verbal preference trials and reject broken renders"),
         (name = "advise", description = "Non-blocking pre-render prompt advisory"),
@@ -106,6 +125,8 @@ pub fn router(app: Shared) -> Router {
         .route("/punctum/whoami", get(whoami))
         .route("/punctum/stores", get(list_stores))
         .route("/punctum/{org}/{store}/axes", get(get_axes))
+        .route("/punctum/{org}/{store}/status", get(get_status))
+        .route("/punctum/{org}/{store}/rescore", post(post_rescore))
         .route("/punctum/{org}/{store}/queue", get(get_queue))
         .route("/punctum/{org}/{store}/trials", post(post_trial))
         .route("/punctum/{org}/{store}/reject", post(post_reject))
@@ -236,6 +257,126 @@ async fn get_axes(State(app): State<Shared>, Path(id): Path<(String, String)>) -
     .into_response()
 }
 
+#[derive(Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct StatusResponse {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_full_rescore_at: Option<String>,
+    pub pan_stores: usize,
+    pub axes: Vec<crate::store::AxisStatus>,
+}
+
+#[utoipa::path(
+    get,
+    path = "/punctum/{org}/{store}/status",
+    tag = "meta",
+    description = "Report when the full Pan corpus was last rescored, overall and per axis, along with trial counts and the next automatic rescore threshold.",
+    params(
+        ("org" = String, Path, description = "judge org"),
+        ("store" = String, Path, description = "judge store"),
+    ),
+    responses((status = 200, body = StatusResponse), (status = 404, body = ErrorBody))
+)]
+async fn get_status(State(app): State<Shared>, Path(id): Path<(String, String)>) -> Response {
+    let ps = match find_store(&app, &id) {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    let (last_full_rescore_at, axes) = ps.status_snapshot();
+    Json(StatusResponse {
+        last_full_rescore_at,
+        pan_stores: app.pan.pan_store_count(),
+        axes,
+    })
+    .into_response()
+}
+
+#[derive(Deserialize, Default, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct RescoreRequest {
+    /// Optional axis slug to retrain and rescore across all Pan stores. Omit to rescore every axis that has at least 3 trials.
+    #[serde(default)]
+    pub axis: Option<String>,
+}
+
+#[derive(Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct RescoreResponse {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_full_rescore_at: Option<String>,
+    pub axes_updated: Vec<String>,
+    pub axes_skipped: Vec<String>,
+    pub status: StatusResponse,
+}
+
+#[utoipa::path(
+    post,
+    path = "/punctum/{org}/{store}/rescore",
+    tag = "meta",
+    description = "On-demand retrain and full-database rescore across all Pan stores for one axis (if `axis` is given) or all axes with at least 3 trials.",
+    params(
+        ("org" = String, Path, description = "judge org"),
+        ("store" = String, Path, description = "judge store"),
+    ),
+    request_body(content = Option<RescoreRequest>, content_type = "application/json"),
+    responses((status = 200, body = RescoreResponse), (status = 400, body = ErrorBody), (status = 404, body = ErrorBody))
+)]
+async fn post_rescore(
+    State(app): State<Shared>,
+    Path(id): Path<(String, String)>,
+    body: Option<Json<RescoreRequest>>,
+) -> Response {
+    let ps = match find_store(&app, &id) {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    let req = body.map(|Json(r)| r).unwrap_or_default();
+    let targets: Vec<String> = if let Some(ref raw) = req.axis {
+        match validate_axis(&ps, Some(raw)) {
+            Ok(slug) => vec![slug],
+            Err(r) => return r,
+        }
+    } else {
+        ps.known_axis_slugs()
+    };
+
+    let pan = Arc::clone(&app.pan);
+    let ps_bg = Arc::clone(&ps);
+    let res = tokio::task::spawn_blocking(move || -> anyhow::Result<(Vec<String>, Vec<String>)> {
+        let mut updated = Vec::new();
+        let mut skipped = Vec::new();
+        for slug in targets {
+            if ps_bg.retrain_axis_via_pan(&pan, &slug)? {
+                updated.push(slug);
+            } else {
+                skipped.push(slug);
+            }
+        }
+        Ok((updated, skipped))
+    })
+    .await;
+
+    match res {
+        Ok(Ok((axes_updated, axes_skipped))) => {
+            let (last_full_rescore_at, axes) = ps.status_snapshot();
+            let status = StatusResponse {
+                last_full_rescore_at: last_full_rescore_at.clone(),
+                pan_stores: app.pan.pan_store_count(),
+                axes,
+            };
+            Json(RescoreResponse {
+                last_full_rescore_at,
+                axes_updated,
+                axes_skipped,
+                status,
+            })
+            .into_response()
+        }
+        Ok(Err(e)) => error(StatusCode::INTERNAL_SERVER_ERROR, e),
+        Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
 #[derive(Deserialize, utoipa::IntoParams)]
 #[serde(rename_all = "camelCase")]
 #[into_params(parameter_in = Query)]
@@ -285,8 +426,11 @@ async fn get_queue(
         Ok(s) => s,
         Err(r) => return r,
     };
+    let axis = match validate_axis(&ps, q.axis.as_deref()) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
     let pan = Arc::clone(&app.pan);
-    let axis = q.axis.clone().unwrap_or_else(|| "punctum".to_string());
     let pan_store = q.pan_store.clone();
     let set_id = q.set_id.clone();
     let format = q.format;
@@ -386,6 +530,10 @@ async fn post_trial(
         Ok(s) => s,
         Err(r) => return r,
     };
+    let axis_slug = match validate_axis(&ps, Some(&body.axis_id)) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
     let author = body
         .author
         .or_else(|| seen.0.as_ref().map(|c| c.subject.clone()))
@@ -409,7 +557,6 @@ async fn post_trial(
     let rec_clone = record.clone();
     let ps_for_write = Arc::clone(&ps);
     let pan = Arc::clone(&app.pan);
-    let axis_slug = crate::store::canonical_axis_slug(&record.axis_id);
     match tokio::task::spawn_blocking(move || ps_for_write.record_trial(&rec_clone)).await {
         Ok(Ok(_)) => {
             let count = ps.trial_count_for_axis(&axis_slug);
@@ -473,6 +620,9 @@ async fn post_reject(
         Ok(s) => s,
         Err(r) => return r,
     };
+    if let Err(r) = validate_axis(&ps, req.axis.as_deref()) {
+        return r;
+    }
     let auth_header = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
