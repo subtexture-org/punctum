@@ -5,84 +5,11 @@
 @prefix rdfs:       <http://www.w3.org/2000/01/rdf-schema#> .
 @prefix xsd:        <http://www.w3.org/2001/XMLSchema#> .
 
-# =============================================================================
-# PUNCTUM ONTOLOGY — standalone non-verbal preference engine
-# =============================================================================
-# What Punctum (repolex-ai/punctum) records about non-verbal preference trials,
-# standardized cross-judge experiments, and discovered coordinate regions across
-# Subtexture media stores. Code implements this ontology; it never emits
-# undeclared predicates.
-#
-# Layering (same discipline as Pan, Ravel, and Horae):
-#   - Own namespace (`punctum:*`) in stored data — zero `subtexture:*` IRIs stored.
-#   - Pan stays pure media storage and enrichment; Punctum references images by
-#     their canonical Pan IRIs (`https://repolex.ai/{squad}/{store}/pan/Image/{id}`).
-#   - Graph-only (`git-lex:foldered` is never used): `punctumd` appends trials
-#     to `<soul>/.punctum/_ignore/trials/*.nq` and projects them into Oxigraph
-#     at `<soul>/.punctum/_ignore/oxigraph` under `<punctum/NamedGraph/trials>`
-#     and `<punctum/NamedGraph/landscape>`.
-#   - Ephemeral per-image float scores (`globalScore`, `storePercentile`,
-#     `uncertainty`) live in binary sidecars (`models/<axis>/scores.bin`) and
-#     join into SPARQL at read time via `SERVICE punctum:score` so retraining
-#     every 10-15 trials never churns 250,000+ triples in RocksDB.
-#
-# CHANGELOG
-# -----------------------------------------------------------------------------
-# v0.2.0 (2026-11-27, ruled by goodlux): QUERY SERVICE TARGET.
-#   (1) + `punctum:service` (`owl:DatatypeProperty`, `owl:equivalentProperty
-#       subtexture:service`, domain `punctum:Query`, range `xsd:string`,
-#       `owl:cardinality 1` — required). Names the service that runs the query
-#       (`git-lex`, `pan`, `ravel`, `horae`, `punctum`, or `syrinx`).
-#   (2) Added explicit `punctum:Query` cardinality restrictions (`sparql` 1,
-#       `service` 1).
-#   (3) `subtexture.ttl` 0.8.0 copied beside this file.
-#
-# v0.1.1 (2026-11-25, requested by goodlux):
-#   + Added `"trio"` (3-up) to `punctum:TrialFormatValue` (`solo`, `duel`, `trio`, `quad`).
-#
-# v0.1.0 (2026-11-24, ruled by goodlux; authored with tr1pl3x-on-gemini-4-carbon-medium): FIRST RELEASE.
-#   (1) Structural & universal bridges to `subtexture.ttl` 0.7.0:
-#       + `punctum:Thing`, `punctum:Set`, `punctum:Query`, `punctum:NamedGraph`
-#       + `id`, `title`, `description`, `abstract`, `cue`, `author`,
-#         `createdDate`, `updatedDate`, `relatedToId`, `sparql`, `parameter`,
-#         `owner`, `visibility`, `readableBy`.
-#   (2) Six domain classes under `punctum:Thing`:
-#       + `punctum:Axis` — preference dimension mapped (default `<punctum/Axis/punctum>`).
-#       + `punctum:Experiment` (`⊑ punctum:Set`) — frozen battery of `Stimulus`
-#         slates administered identically to humans, embodied souls, and bare
-#         zero-context substrates.
-#       + `punctum:Stimulus` — one prescribed candidate slate inside an `Experiment`.
-#       + `punctum:Run` — one judging session by an `author` under a `contextCondition`.
-#       + `punctum:Trial` — one immutable choice screen (`solo`, `duel`, `quad`).
-#       + `punctum:Region` — a discovered non-verbal 2,048-d coordinate cluster or
-#         sparse dictionary atom (`peak`, `gray-zone`, `valley`), endorsable
-#         visually without requiring English words.
-#   (3) Typed edges earned by the two-role rule:
-#       + `punctum:candidateId` and `punctum:winnerId` on `Trial` both target
-#         `pan:Image` Things in distinct roles (all candidates displayed vs. the
-#         chosen winner), so `relatedToId` alone cannot disambiguate them.
-#         All single-role links (`Trial -> Run`, `Trial -> Stimulus`, `Run -> Axis`,
-#         `Run -> Experiment`, `Stimulus -> Experiment`, `Region -> Axis`) use
-#         `punctum:relatedToId`.
-#   DELIBERATELY NOT DONE:
-#     - No banned property names (`kind`, `made`, `mode`).
-#     - No hardcoded raw point deltas (`+1`, `-0.33`) on `Trial`: Plackett-Luce
-#       and Bernoulli threshold estimators derive gradients from `candidateId`
-#       + `winnerId` + `trialOutcome` so new models can replay history cleanly.
-#     - No static per-image score triples stored in Oxigraph; `globalScore`,
-#       `storePercentile`, and `uncertainty` are virtual predicates served by
-#       `SERVICE punctum:score`.
-# =============================================================================
-
 <https://repolex.ai/ontology/punctum> a owl:Ontology ;
     rdfs:label "Punctum Ontology" ;
     rdfs:comment "Non-verbal preference trials, cross-judge experiments, coordinate gray-zone regions, and live SPARQL score joins across Subtexture media stores." ;
     owl:imports <https://repolex.ai/ontology/subtexture> ;
     owl:versionInfo "0.2.0" .
-
-# -----------------------------------------------------------------------------
-# 1. BASE CLASSES & NAMED GRAPH METADATA
-# -----------------------------------------------------------------------------
 
 punctum:NamedGraph a owl:Class ;
     rdfs:subClassOf subtexture:NamedGraph , subtexture:DefaultGraph ;
@@ -124,10 +51,6 @@ punctum:readableBy a owl:ObjectProperty ;
     rdfs:comment "Soul or squad IRIs permitted to read this graph when visibility is shared; do not repeat the key." ;
     rdfs:domain punctum:NamedGraph ;
     rdfs:range subtexture:Thing .
-
-# -----------------------------------------------------------------------------
-# 2. UNIVERSAL THING BRIDGES
-# -----------------------------------------------------------------------------
 
 punctum:id a owl:ObjectProperty ;
     owl:equivalentProperty subtexture:id ;
@@ -213,10 +136,6 @@ punctum:parameter a owl:DatatypeProperty ;
     rdfs:domain punctum:Query ;
     rdfs:range xsd:string .
 
-# -----------------------------------------------------------------------------
-# 3. DOMAIN CLASSES
-# -----------------------------------------------------------------------------
-
 punctum:Axis a owl:Class ;
     rdfs:subClassOf punctum:Thing ;
     rdfs:label "Axis" ;
@@ -246,10 +165,6 @@ punctum:Region a owl:Class ;
     rdfs:subClassOf punctum:Thing ;
     rdfs:label "Region" ;
     rdfs:comment "A discovered non-verbal coordinate neighborhood or sparse dictionary atom in embedding space (peak, gray-zone, or valley)." .
-
-# -----------------------------------------------------------------------------
-# 4. RUN, STIMULUS & TRIAL PROPERTIES
-# -----------------------------------------------------------------------------
 
 punctum:ContextConditionValue a rdfs:Datatype ;
     owl:oneOf ( "human" "embodied-soul" "bare-substrate" ) .
@@ -317,8 +232,6 @@ punctum:isAfk a owl:DatatypeProperty ;
     rdfs:domain punctum:Trial ;
     rdfs:range xsd:boolean .
 
-# RDF 1.2 triple-term annotations on <<( ?trial punctum:candidateId ?img )>>:
-
 punctum:slotIndex a owl:DatatypeProperty ;
     rdfs:label "slotIndex" ;
     rdfs:comment "Zero-based display slot on <<( ?trial punctum:candidateId ?img )>> to audit positional bias." ;
@@ -330,10 +243,6 @@ punctum:priorScore a owl:DatatypeProperty ;
     rdfs:comment "Predicted globalScore at display time on <<( ?trial punctum:candidateId ?img )>>." ;
     rdfs:domain rdf:Statement ;
     rdfs:range xsd:double .
-
-# -----------------------------------------------------------------------------
-# 5. NON-VERBAL LANDSCAPE REGION PROPERTIES
-# -----------------------------------------------------------------------------
 
 punctum:RegionRoleValue a rdfs:Datatype ;
     owl:oneOf ( "peak" "gray-zone" "valley" "atom" ) .
@@ -389,12 +298,6 @@ punctum:negativeTerm a owl:DatatypeProperty ;
     rdfs:domain punctum:Region ;
     rdfs:range xsd:string .
 
-# -----------------------------------------------------------------------------
-# 6. VIRTUAL PREDICATES FOR `SERVICE punctum:score`
-# -----------------------------------------------------------------------------
-# Evaluated dynamically from in-memory binary score tables via Oxigraph's
-# DefaultServiceHandler; never materialized into RocksDB.
-
 punctum:globalScore a owl:DatatypeProperty ;
     rdfs:label "globalScore" ;
     rdfs:comment "Virtual SERVICE punctum:score predicate: predicted preference probability in [0, 1] across the global pool." ;
@@ -412,10 +315,6 @@ punctum:uncertainty a owl:DatatypeProperty ;
     rdfs:comment "Virtual SERVICE punctum:score predicate: gray-zone entropy / epistemic disagreement in [0, 1]." ;
     rdfs:domain subtexture:Thing ;
     rdfs:range xsd:double .
-
-# -----------------------------------------------------------------------------
-# 7. CARDINALITY
-# -----------------------------------------------------------------------------
 
 punctum:NamedGraph rdfs:subClassOf
     [ a owl:Restriction ; owl:onProperty punctum:owner      ; owl:maxCardinality 1 ] ,
