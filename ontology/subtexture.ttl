@@ -238,20 +238,20 @@ subtexture:updatedDate a owl:DatatypeProperty ;
     rdfs:range xsd:dateTime .
 
 # Expected values for `subtexture:author`:
-#   - `"{username}-on-{substrate}"` when the runtime model/substrate is known
+#   - `"{username}-on-{model}"` when the runtime model is known
 #     (e.g. `"tr1pl3x-on-gemini-4-carbon-medium"`, `"s3lk13-on-claude-fable-5-2"`).
-#   - Bare `"{username}"` when no model substrate applies or is known — always
+#   - Bare `"{username}"` when no model applies or is known — always
 #     bare for humans (`"goodlux"`, never `"-on-carbon"`) and when a harness or
 #     peer header reports no model (`"spacegoat"`). Never guess or hardcode a
 #     fallback model id.
 #   - Canonical usernames are hyphen-free (`^[a-z0-9]+$`), so the first `"-on-"`
-#     splits `{username}` and `{substrate}` without ambiguity. To query an agent
-#     across all substrates: `FILTER(?a = "s3lk13" || STRSTARTS(?a, "s3lk13-on-"))`.
+#     splits `{username}` and `{model}` without ambiguity. To query an agent
+#     across all models: `FILTER(?a = "s3lk13" || STRSTARTS(?a, "s3lk13-on-"))`.
 #   - Self-reported / session-populated `xsd:string` convention, not cryptographic
 #     proof; multi-valued (`0..*`) so co-authors may all be recorded.
 subtexture:author a owl:DatatypeProperty ;
     rdfs:label "author" ;
-    rdfs:comment "Who authored this: '{username}-on-{substrate}' when model is known, or bare '{username}' (humans or unknown model); multi-valued — do not repeat the key." ;
+    rdfs:comment "Who authored this: '{username}-on-{model}' when model is known, or bare '{username}' (humans or unknown model); multi-valued — do not repeat the key." ;
     rdfs:domain subtexture:Thing ;
     rdfs:range xsd:string .
 
