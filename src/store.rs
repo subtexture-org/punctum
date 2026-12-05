@@ -116,6 +116,46 @@ pub struct AxisStatus {
     pub next_rescore_at_trial: usize,
 }
 
+#[derive(Clone, Debug, serde::Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct DefeatedCandidate {
+    pub image_id: String,
+    pub slot_index: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub global_score: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub store_percentile: Option<f64>,
+}
+
+#[derive(Clone, Debug, serde::Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct WinRow {
+    pub trial_id: String,
+    pub created_date: String,
+    pub trial_format: TrialFormat,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sampling_strategy: Option<crate::model::SamplingStrategy>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decision_milliseconds: Option<i64>,
+    pub winner_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub winner_global_score: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub winner_store_percentile: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub winner_uncertainty: Option<f64>,
+    pub defeated: Vec<DefeatedCandidate>,
+}
+
+#[derive(Clone, Debug, serde::Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct WinsResponse {
+    pub axis: String,
+    pub total_matching_trials: usize,
+    pub unique_winners: usize,
+    pub wins: Vec<WinRow>,
+}
+
 pub struct PunctumStore {
     pub org: String,
     pub name: String,
@@ -968,17 +1008,7 @@ impl PunctumStore {
         }
 
         let mut judged = self.judged_iris_for_axis(&axis_slug);
-        let probes_snap: HashMap<Vec<String>, crate::probe::TrainedProbe> = self
-            .probes
-            .read()
-            .ok()
-            .map(|g| {
-                g.iter()
-                    .filter(|((a, _), _)| a == &axis_slug)
-                    .map(|((_, k), v)| (k.clone(), v.clone()))
-                    .collect()
-            })
-            .unwrap_or_default();
+        let probes_snap = self.ensure_probes_for_axis(pan, &axis_slug).unwrap_or_default();
         let has_model = !probes_snap.is_empty() && judged.len() >= 5;
         let primary_key = vec![pan.primary_index().to_string()];
 
@@ -1212,6 +1242,385 @@ impl PunctumStore {
             .count()
     }
 
+    /// Ensure in-memory `TrainedProbe`s exist for `axis` without running a full-pool
+    /// rescore. Fits from trial vectors (~150 ms) on first call after daemon startup
+    /// and returns cached probes on subsequent calls.
+    pub fn ensure_probes_for_axis(
+        &self,
+        pan: &crate::vectors::PanClient,
+        axis: &str,
+    ) -> anyhow::Result<HashMap<Vec<String>, crate::probe::TrainedProbe>> {
+        let axis_slug = canonical_axis_slug(axis);
+        if let Ok(guard) = self.probes.read() {
+            let snap: HashMap<Vec<String>, crate::probe::TrainedProbe> = guard
+                .iter()
+                .filter(|((a, _), _)| a == &axis_slug)
+                .map(|((_, k), v)| (k.clone(), v.clone()))
+                .collect();
+            if !snap.is_empty() {
+                return Ok(snap);
+            }
+        }
+
+        let trials: Vec<TrialRecord> = self
+            .trials_log
+            .read()
+            .map(|l| {
+                l.iter()
+                    .filter(|t| canonical_axis_slug(&t.axis_id) == axis_slug)
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        if trials.len() < 3 {
+            return Ok(HashMap::new());
+        }
+
+        let pan_stores = pan.refresh_stores(15);
+        if pan_stores.is_empty() {
+            return Ok(HashMap::new());
+        }
+
+        let mut needed_index_names: Vec<String> = Vec::new();
+        let mut distinct_sets: Vec<Vec<(String, usize)>> = Vec::new();
+        let mut primary_spec: Option<(String, usize)> = None;
+
+        for st in &pan_stores {
+            let active = pan.active_indexes_for_store(st);
+            for (name, dim) in &active {
+                if !needed_index_names.contains(name) {
+                    needed_index_names.push(name.clone());
+                }
+                if name == pan.primary_index() && primary_spec.is_none() {
+                    primary_spec = Some((name.clone(), *dim));
+                }
+            }
+            if !active.is_empty() && !distinct_sets.contains(&active) {
+                distinct_sets.push(active);
+            }
+        }
+        if let Some(ps) = primary_spec {
+            let single = vec![ps];
+            if !distinct_sets.contains(&single) {
+                distinct_sets.push(single);
+            }
+        }
+
+        let mut trial_iris: Vec<String> = Vec::new();
+        for t in &trials {
+            for c in &t.candidates {
+                trial_iris.push(c.image_id.clone());
+            }
+        }
+        let vectors_by_index = pan.fetch_multi_index_vectors(&needed_index_names, &trial_iris);
+
+        let mut fitted: HashMap<Vec<String>, crate::probe::TrainedProbe> = HashMap::new();
+        let ts = now();
+        for idx_set in &distinct_sets {
+            let specs: Vec<crate::probe::ProbeIndexSpec> = idx_set
+                .iter()
+                .filter_map(|(name, dim)| {
+                    let resolved_dim = if *dim > 0 {
+                        *dim
+                    } else {
+                        vectors_by_index
+                            .get(name)
+                            .and_then(|m| m.values().next().map(|v| v.len()))
+                            .unwrap_or(0)
+                    };
+                    (resolved_dim > 0).then(|| crate::probe::ProbeIndexSpec {
+                        index: name.clone(),
+                        dim: resolved_dim,
+                        l2_lambda: pan.l2_lambda_for(name),
+                        optional: pan.is_optional(name),
+                        raw: pan.is_raw(name),
+                    })
+                })
+                .collect();
+            if specs.len() != idx_set.len() {
+                continue;
+            }
+            if let Some(probe) =
+                crate::probe::TrainedProbe::fit_multi_index(&specs, &vectors_by_index, &trials, ts)
+            {
+                let key: Vec<String> = idx_set.iter().map(|(n, _)| n.clone()).collect();
+                fitted.insert(key, probe);
+            }
+        }
+        if !fitted.is_empty() {
+            if let Ok(mut guard) = self.probes.write() {
+                guard.retain(|(a, _), _| a != &axis_slug);
+                for (k, v) in &fitted {
+                    guard.insert((axis_slug.clone(), k.clone()), v.clone());
+                }
+            }
+        }
+        Ok(fitted)
+    }
+
+    /// Resolve a full Pan IRI, `{org}/{store}/{id}` shorthand, or bare `<id>` into
+    /// a canonical `https://repolex.ai/{org}/{store}/pan/Image/{id}` IRI.
+    pub fn resolve_image_iri(&self, raw: &str, pan_store_hint: Option<&str>) -> Option<String> {
+        let trimmed = raw.trim().trim_start_matches('<').trim_end_matches('>');
+        if trimmed.is_empty() {
+            return None;
+        }
+        if let Some((org, st, id)) = crate::vectors::parse_pan_image_iri(trimmed) {
+            return Some(crate::vectors::canonical_image_iri(&org, &st, &id));
+        }
+        let slash_parts: Vec<&str> = trimmed.split('/').filter(|p| !p.is_empty()).collect();
+        if slash_parts.len() == 3 {
+            return Some(crate::vectors::canonical_image_iri(
+                slash_parts[0],
+                slash_parts[1],
+                slash_parts[2],
+            ));
+        }
+        if let Some(hint) = pan_store_hint {
+            let hp: Vec<&str> = hint.split('/').filter(|p| !p.is_empty()).collect();
+            if hp.len() == 2 {
+                return Some(crate::vectors::canonical_image_iri(hp[0], hp[1], trimmed));
+            }
+        }
+        let suffix = format!("/pan/Image/{trimmed}");
+        if let Ok(scores) = self.scores.read() {
+            if let Some(found) = scores.keys().find(|k| k.ends_with(&suffix)) {
+                return Some(found.clone());
+            }
+        }
+        if let Ok(log) = self.trials_log.read() {
+            for t in log.iter() {
+                for c in &t.candidates {
+                    if c.image_id.ends_with(&suffix) {
+                        return Some(c.image_id.clone());
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Attribute one or more `(image, optional compare_image)` pairs across all
+    /// configured multi-index probe channels via a single batched Pan vector fetch.
+    pub fn attribute_items_via_pan(
+        &self,
+        pan: &crate::vectors::PanClient,
+        axis: &str,
+        pan_store_hint: Option<&str>,
+        items: &[(String, Option<String>)],
+    ) -> anyhow::Result<Vec<crate::probe::ImageAttribution>> {
+        let axis_slug = canonical_axis_slug(axis);
+        let probes = self.ensure_probes_for_axis(pan, &axis_slug)?;
+        if probes.is_empty() {
+            anyhow::bail!("axis '{axis_slug}' does not have enough trials (< 3) to fit a probe yet");
+        }
+        let pan_stores = pan.refresh_stores(15);
+        let store_map: HashMap<String, crate::vectors::PanStoreMeta> =
+            pan_stores.into_iter().map(|s| (s.slug.clone(), s)).collect();
+        let primary_key = vec![pan.primary_index().to_string()];
+
+        let mut resolved_pairs: Vec<(String, Option<String>)> = Vec::with_capacity(items.len());
+        let mut all_iris: Vec<String> = Vec::with_capacity(items.len() * 2);
+        let mut needed_indexes: Vec<String> = Vec::new();
+
+        for (_, probe) in &probes {
+            for name in probe.index_names() {
+                if !needed_indexes.contains(&name) {
+                    needed_indexes.push(name);
+                }
+            }
+        }
+
+        for (raw_img, raw_cmp) in items {
+            let img_iri = self
+                .resolve_image_iri(raw_img, pan_store_hint)
+                .ok_or_else(|| anyhow::anyhow!("could not resolve image IRI for '{raw_img}' (pass full Pan IRI or panStore=org/store)"))?;
+            let cmp_iri = match raw_cmp {
+                Some(rc) if !rc.trim().is_empty() => Some(
+                    self.resolve_image_iri(rc, pan_store_hint)
+                        .ok_or_else(|| anyhow::anyhow!("could not resolve compare image IRI for '{rc}'"))?,
+                ),
+                _ => None,
+            };
+            all_iris.push(img_iri.clone());
+            if let Some(ref c) = cmp_iri {
+                all_iris.push(c.clone());
+            }
+            resolved_pairs.push((img_iri, cmp_iri));
+        }
+
+        let vectors_by_index = pan.fetch_multi_index_vectors(&needed_indexes, &all_iris);
+        let mut out = Vec::with_capacity(resolved_pairs.len());
+
+        for (img_iri, cmp_iri) in &resolved_pairs {
+            let store_key = extract_pan_store_key(img_iri);
+            let preferred_probe = store_key
+                .as_deref()
+                .and_then(|sk| store_map.get(sk))
+                .and_then(|st| {
+                    let active_key: Vec<String> = pan
+                        .active_indexes_for_store(st)
+                        .into_iter()
+                        .map(|(n, _)| n)
+                        .collect();
+                    probes.get(&active_key)
+                })
+                .or_else(|| {
+                    probes
+                        .iter()
+                        .max_by_key(|(k, _)| k.len())
+                        .map(|(_, p)| p)
+                })
+                .or_else(|| probes.get(&primary_key));
+
+            let Some(probe) = preferred_probe else {
+                anyhow::bail!("no compatible probe found for '{img_iri}' on axis '{axis_slug}'");
+            };
+
+            // If `preferred_probe` requires an index missing on `cmp_iri` (e.g. cross-store duel),
+            // gracefully fall back to the widest probe whose required indexes cover both images.
+            let attr = probe
+                .attribute_pair(&axis_slug, img_iri, cmp_iri.as_deref(), &vectors_by_index)
+                .or_else(|| {
+                    let mut candidates: Vec<&crate::probe::TrainedProbe> = probes.values().collect();
+                    candidates.sort_by_key(|p| std::cmp::Reverse(p.index_specs().len()));
+                    candidates.into_iter().find_map(|p| {
+                        p.attribute_pair(&axis_slug, img_iri, cmp_iri.as_deref(), &vectors_by_index)
+                    })
+                })
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "missing required Pan vectors for '{img_iri}'{}",
+                        cmp_iri
+                            .as_ref()
+                            .map(|c| format!(" or '{c}'"))
+                            .unwrap_or_default()
+                    )
+                })?;
+            out.push(attr);
+        }
+
+        Ok(out)
+    }
+
+    /// Return non-AFK winning trials on `axis` together with the defeated candidate
+    /// images from each trial screen, decision latency, and live axis scores.
+    pub fn winning_trials(
+        &self,
+        axis: &str,
+        pan_store_filter: Option<&str>,
+        format_filter: Option<TrialFormat>,
+        max_ms: Option<i64>,
+        sort: Option<&str>,
+        limit: usize,
+    ) -> WinsResponse {
+        let axis_slug = canonical_axis_slug(axis);
+        let store_prefix = pan_store_filter
+            .map(|s| s.trim().trim_matches('/').to_string())
+            .filter(|s| !s.is_empty())
+            .map(|s| format!("https://repolex.ai/{s}/pan/Image/"));
+
+        let score_map: HashMap<String, ImageScore> = self
+            .scores_by_axis
+            .read()
+            .ok()
+            .and_then(|m| m.get(&axis_slug).cloned())
+            .or_else(|| {
+                (axis_slug == "punctum")
+                    .then(|| self.scores.read().ok().map(|g| g.clone()))
+                    .flatten()
+            })
+            .unwrap_or_default();
+
+        let trials = self
+            .trials_log
+            .read()
+            .map(|l| l.clone())
+            .unwrap_or_default();
+
+        let mut rows: Vec<WinRow> = Vec::new();
+        let mut unique_winners: HashSet<String> = HashSet::new();
+
+        for t in trials {
+            if t.is_afk || canonical_axis_slug(&t.axis_id) != axis_slug {
+                continue;
+            }
+            if let Some(fmt) = format_filter {
+                if t.trial_format != fmt {
+                    continue;
+                }
+            }
+            if let Some(ceiling) = max_ms {
+                if t.decision_milliseconds.is_none_or(|ms| ms > ceiling) {
+                    continue;
+                }
+            }
+            let win_iri = match (t.trial_format, t.trial_outcome) {
+                (TrialFormat::Solo, TrialOutcome::Liked) => {
+                    t.winner_id.clone().or_else(|| t.candidates.first().map(|c| c.image_id.clone()))
+                }
+                (_, TrialOutcome::Selected) => t.winner_id.clone(),
+                _ => None,
+            };
+            let Some(winner_id) = win_iri else { continue };
+            if let Some(ref pref) = store_prefix {
+                if !winner_id.starts_with(pref) {
+                    continue;
+                }
+            }
+
+            unique_winners.insert(winner_id.clone());
+            let w_sc = score_map.get(&winner_id).copied();
+            let defeated: Vec<DefeatedCandidate> = t
+                .candidates
+                .iter()
+                .filter(|c| c.image_id != winner_id)
+                .map(|c| {
+                    let d_sc = score_map.get(&c.image_id).copied();
+                    DefeatedCandidate {
+                        image_id: c.image_id.clone(),
+                        slot_index: c.slot_index,
+                        global_score: d_sc.map(|s| (s.global_score * 10000.0).round() / 10000.0),
+                        store_percentile: d_sc.map(|s| (s.store_percentile * 10000.0).round() / 10000.0),
+                    }
+                })
+                .collect();
+
+            rows.push(WinRow {
+                trial_id: t.id,
+                created_date: t.created_date.to_rfc3339(),
+                trial_format: t.trial_format,
+                sampling_strategy: t.sampling_strategy,
+                decision_milliseconds: t.decision_milliseconds,
+                winner_id,
+                winner_global_score: w_sc.map(|s| (s.global_score * 10000.0).round() / 10000.0),
+                winner_store_percentile: w_sc.map(|s| (s.store_percentile * 10000.0).round() / 10000.0),
+                winner_uncertainty: w_sc.map(|s| (s.uncertainty * 10000.0).round() / 10000.0),
+                defeated,
+            });
+        }
+
+        let total_matching_trials = rows.len();
+        match sort.unwrap_or("recent") {
+            "fastest" => rows.sort_by_key(|r| r.decision_milliseconds.unwrap_or(i64::MAX)),
+            "score" => rows.sort_by(|a, b| {
+                b.winner_global_score
+                    .unwrap_or(-1.0)
+                    .partial_cmp(&a.winner_global_score.unwrap_or(-1.0))
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            }),
+            _ => rows.reverse(), // newest first
+        }
+        rows.truncate(limit.clamp(1, 5000));
+
+        WinsResponse {
+            axis: axis_slug,
+            total_matching_trials,
+            unique_winners: unique_winners.len(),
+            wins: rows,
+        }
+    }
+
     /// Build a `SparqlEvaluator` pre-wired with `SERVICE punctum:score` so SPARQL
     /// queries can join live `globalScore`, `storePercentile`, and `uncertainty`
     /// onto any `pan:Image` IRI without materializing float triples in RocksDB.
@@ -1424,5 +1833,15 @@ mod tests {
         let Term::Literal(pct_lit) = row.get("pct").unwrap() else { panic!("literal") };
         let pct: f64 = pct_lit.value().parse().unwrap();
         assert!((pct - 1.0).abs() < 1e-9, "winner of 2 s3lk13 images must be 1.0 percentile in s3lk13 store, got {pct}");
+
+        let wins = ps.winning_trials("punctum", Some("7r1pl3f0rc3/s3lk13"), Some(TrialFormat::Quad), Some(5000), Some("fastest"), 50);
+        assert_eq!(wins.total_matching_trials, 1);
+        assert_eq!(wins.unique_winners, 1);
+        assert_eq!(wins.wins[0].winner_id, img_a);
+        assert_eq!(wins.wins[0].defeated.len(), 3);
+        assert_eq!(
+            ps.resolve_image_iri("20260904-034953-aaaa1111", None).as_deref(),
+            Some(img_a)
+        );
     }
 }
