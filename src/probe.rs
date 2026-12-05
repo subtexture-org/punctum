@@ -21,8 +21,9 @@ use crate::model::{
 use crate::model::ImageScore;
 use crate::vectors::PanIndexHeads;
 use chrono::{DateTime, FixedOffset};
+use rand::rngs::StdRng;
 use rand::seq::SliceRandom;
-use rand::Rng;
+use rand::{Rng, SeedableRng};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 
@@ -64,7 +65,66 @@ struct MultiIndexLinearHead {
     /// Parallel to `TrainedProbe::index_specs`: `Some(pb)` for `optional` indexes
     /// (with raw standardization offset folded in), `None` for required indexes.
     present_bias_by_index: Vec<Option<f32>>,
+    /// Empirical mean raw logit (`dot(w_m, x_m) + pb_m`) across training images where
+    /// index `m` is present, so single-image per-channel attribution is centered at zero.
+    baseline_logit_by_index: Vec<f32>,
     bias: f32,
+}
+
+#[derive(Clone, Debug, Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ChannelBreakdown {
+    pub channel: String,
+    pub index: String,
+    pub present: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub compare_present: Option<bool>,
+    /// Mean logit contribution relative to the training-set average for this channel.
+    pub centered_logit: f64,
+    /// Exact uncentered additive term (`dot(w_m, x_m) + present_bias_m`).
+    pub raw_logit: f64,
+    /// Standard deviation of this channel's logit across the 5 bootstrap heads.
+    pub head_std: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub compare_centered_logit: Option<f64>,
+    /// Winner-minus-loser logit contribution on this channel (`compare` provided).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub delta_logit: Option<f64>,
+    /// Share of positive channel lift (`[0, 1]`) carried by this channel.
+    pub positive_share: f64,
+}
+
+#[derive(Clone, Debug, Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ImageAttribution {
+    pub axis: String,
+    pub image_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub compare_image_id: Option<String>,
+    pub mean_score: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub compare_mean_score: Option<f64>,
+    pub mean_logit: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub compare_mean_logit: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub delta_logit: Option<f64>,
+    pub base_bias: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dominant_channel: Option<String>,
+    pub channels: Vec<ChannelBreakdown>,
+}
+
+pub fn channel_slug_for_index(index: &str) -> String {
+    match index {
+        "qwen3-vl-embedding-2b" => "scene".into(),
+        "dinov3-vith16plus-s512-clsmean" => "composition".into(),
+        "color-light-craft-v1" => "light-color".into(),
+        "pose-depth-geo-v1" => "pose-framing".into(),
+        "buffalo-l-primary-v1" => "identity".into(),
+        "face-affect-v1" => "expression".into(),
+        other => other.into(),
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -345,7 +405,7 @@ impl TrainedProbe {
             return None;
         }
 
-        let mut rng = rand::thread_rng();
+        let mut rng = StdRng::seed_from_u64(0x5055_4E43_5455_4D01 ^ (examples.len() as u64));
         let mut heads = Vec::with_capacity(ENSEMBLE_HEADS);
 
         for head_idx in 0..ENSEMBLE_HEADS {
@@ -376,6 +436,23 @@ impl TrainedProbe {
                         head.bias += offset as f32;
                     }
                 }
+                // Record empirical mean raw logit across all training images (0.0 when optional index absent).
+                let mut sum_raw = 0.0_f64;
+                if let Some(map) = vectors_by_index.get(&spec.index) {
+                    let pb_m = head.present_bias_by_index[m].unwrap_or(0.0);
+                    for &iri in &trial_iris {
+                        if let Some(v) = map.get(iri) {
+                            if v.len() == spec.dim {
+                                sum_raw += (dot(&head.weights_by_index[m], v) + pb_m) as f64;
+                            }
+                        }
+                    }
+                }
+                head.baseline_logit_by_index[m] = if !trial_iris.is_empty() {
+                    (sum_raw / (trial_iris.len() as f64)) as f32
+                } else {
+                    0.0
+                };
             }
             heads.push(head);
         }
@@ -463,6 +540,167 @@ impl TrainedProbe {
             );
         }
         out
+    }
+    /// Decompose one image (or a winner-vs-loser pair) into exact additive per-channel
+    /// log-odds across all active indexes in this probe.
+    pub fn attribute_pair(
+        &self,
+        axis: &str,
+        image_id: &str,
+        compare_id: Option<&str>,
+        vectors_by_index: &HashMap<String, HashMap<String, Vec<f32>>>,
+    ) -> Option<ImageAttribution> {
+        let gather = |iri: &str| -> Option<Vec<Option<&Vec<f32>>>> {
+            let mut out = Vec::with_capacity(self.index_specs.len());
+            for spec in &self.index_specs {
+                match vectors_by_index
+                    .get(&spec.index)
+                    .and_then(|m| m.get(iri))
+                    .filter(|v| v.len() == spec.dim)
+                {
+                    Some(v) => out.push(Some(v)),
+                    None if spec.optional => out.push(None),
+                    None => return None,
+                }
+            }
+            Some(out)
+        };
+
+        let img_vecs = gather(image_id)?;
+        let cmp_vecs = match compare_id {
+            Some(cid) => Some(gather(cid)?),
+            None => None,
+        };
+
+        let h_len = self.heads.len().max(1);
+        let h_f = h_len as f64;
+        let m_len = self.index_specs.len();
+
+        let eval_heads = |vecs: &[Option<&Vec<f32>>]| -> (f64, f64, Vec<Vec<f64>>, Vec<Vec<f64>>) {
+            let mut raw_by_m = vec![Vec::with_capacity(h_len); m_len];
+            let mut cen_by_m = vec![Vec::with_capacity(h_len); m_len];
+            let mut tot_logits = Vec::with_capacity(h_len);
+            let mut tot_probs = Vec::with_capacity(h_len);
+
+            for h in &self.heads {
+                let mut u = h.bias as f64;
+                for (m, maybe_v) in vecs.iter().enumerate() {
+                    let raw = match maybe_v {
+                        Some(v) => {
+                            let mut term = dot(&h.weights_by_index[m], v) as f64;
+                            if let Some(pb) = h.present_bias_by_index[m] {
+                                term += pb as f64;
+                            }
+                            term
+                        }
+                        None => 0.0,
+                    };
+                    let cen = if maybe_v.is_some() {
+                        raw - (h.baseline_logit_by_index[m] as f64)
+                    } else {
+                        -(h.baseline_logit_by_index[m] as f64)
+                    };
+                    raw_by_m[m].push(raw);
+                    cen_by_m[m].push(cen);
+                    u += raw;
+                }
+                tot_logits.push(u);
+                tot_probs.push(sigmoid(u));
+            }
+            let mean_u = tot_logits.iter().sum::<f64>() / h_f;
+            let mean_p = tot_probs.iter().sum::<f64>() / h_f;
+            (mean_p, mean_u, raw_by_m, cen_by_m)
+        };
+
+        let (mean_score, mean_logit, raw_a, cen_a) = eval_heads(&img_vecs);
+        let cmp_eval = cmp_vecs.as_ref().map(|cv| eval_heads(cv));
+        let base_bias = self.heads.iter().map(|h| h.bias as f64).sum::<f64>() / h_f;
+
+        let mut raw_means = Vec::with_capacity(m_len);
+        let mut cen_means = Vec::with_capacity(m_len);
+        let mut head_stds = Vec::with_capacity(m_len);
+        let mut cmp_cen_means = Vec::with_capacity(m_len);
+        let mut deltas = Vec::with_capacity(m_len);
+
+        for m in 0..m_len {
+            let rm = raw_a[m].iter().sum::<f64>() / h_f;
+            let cm = cen_a[m].iter().sum::<f64>() / h_f;
+            let var = raw_a[m].iter().map(|x| (x - rm).powi(2)).sum::<f64>() / h_f;
+            raw_means.push(rm);
+            cen_means.push(cm);
+            head_stds.push(var.sqrt());
+
+            if let Some((_, _, ref raw_b, ref cen_b)) = cmp_eval {
+                let rmb = raw_b[m].iter().sum::<f64>() / h_f;
+                let cmb = cen_b[m].iter().sum::<f64>() / h_f;
+                cmp_cen_means.push(Some(cmb));
+                deltas.push(Some(rm - rmb));
+            } else {
+                cmp_cen_means.push(None);
+                deltas.push(None);
+            }
+        }
+
+        let pos_denom: f64 = if cmp_eval.is_some() {
+            deltas
+                .iter()
+                .filter_map(|d| *d)
+                .map(|d| d.max(0.0))
+                .sum::<f64>()
+        } else {
+            cen_means.iter().map(|c| c.max(0.0)).sum::<f64>()
+        };
+
+        let mut channels = Vec::with_capacity(m_len);
+        let mut best_driver: Option<(f64, String)> = None;
+
+        for (m, spec) in self.index_specs.iter().enumerate() {
+            let slug = channel_slug_for_index(&spec.index);
+            let driver_val = deltas[m].unwrap_or(cen_means[m]);
+            let pos_share = if pos_denom > 1e-9 {
+                driver_val.max(0.0) / pos_denom
+            } else {
+                0.0
+            };
+            if best_driver.as_ref().is_none_or(|(b, _)| driver_val > *b) {
+                best_driver = Some((driver_val, slug.clone()));
+            }
+            channels.push(ChannelBreakdown {
+                channel: slug,
+                index: spec.index.clone(),
+                present: img_vecs[m].is_some(),
+                compare_present: cmp_vecs.as_ref().map(|cv| cv[m].is_some()),
+                centered_logit: (cen_means[m] * 10000.0).round() / 10000.0,
+                raw_logit: (raw_means[m] * 10000.0).round() / 10000.0,
+                head_std: (head_stds[m] * 10000.0).round() / 10000.0,
+                compare_centered_logit: cmp_cen_means[m].map(|v| (v * 10000.0).round() / 10000.0),
+                delta_logit: deltas[m].map(|v| (v * 10000.0).round() / 10000.0),
+                positive_share: (pos_share * 10000.0).round() / 10000.0,
+            });
+        }
+
+        let (compare_mean_score, compare_mean_logit, delta_logit) = match cmp_eval {
+            Some((cp, cu, _, _)) => (
+                Some((cp * 10000.0).round() / 10000.0),
+                Some((cu * 10000.0).round() / 10000.0),
+                Some(((mean_logit - cu) * 10000.0).round() / 10000.0),
+            ),
+            None => (None, None, None),
+        };
+
+        Some(ImageAttribution {
+            axis: axis.to_string(),
+            image_id: image_id.to_string(),
+            compare_image_id: compare_id.map(String::from),
+            mean_score: (mean_score * 10000.0).round() / 10000.0,
+            compare_mean_score,
+            mean_logit: (mean_logit * 10000.0).round() / 10000.0,
+            compare_mean_logit,
+            delta_logit,
+            base_bias: (base_bias * 10000.0).round() / 10000.0,
+            dominant_channel: best_driver.map(|(_, s)| s),
+            channels,
+        })
     }
 }
 
@@ -591,6 +829,7 @@ fn fit_single_multi_head(
     MultiIndexLinearHead {
         weights_by_index: w,
         present_bias_by_index,
+        baseline_logit_by_index: vec![0.0_f32; n_idx],
         bias: b,
     }
 }
@@ -1071,5 +1310,25 @@ mod tests {
             s_face > s_noface + 0.08,
             "expected optional present_bias separation: face={s_face:.3} vs noface={s_noface:.3}"
         );
+
+        // Per-channel attribution on face_7 vs noface_7 must attribute 100% of delta to `expression`!
+        let attr = probe
+            .attribute_pair(
+                "punctum",
+                "https://repolex.ai/7r1pl3f0rc3/kira/pan/Image/face_7",
+                Some("https://repolex.ai/7r1pl3f0rc3/kira/pan/Image/noface_7"),
+                &by_idx,
+            )
+            .expect("attribution succeeds");
+        assert_eq!(attr.dominant_channel.as_deref(), Some("expression"));
+        let sum_raw: f64 = attr.base_bias + attr.channels.iter().map(|c| c.raw_logit).sum::<f64>();
+        assert!(
+            (sum_raw - attr.mean_logit).abs() < 1e-3,
+            "additive raw_logit sum {sum_raw} != mean_logit {}",
+            attr.mean_logit
+        );
+        assert_eq!(attr.channels[0].delta_logit, Some(0.0));
+        assert!(attr.channels[1].delta_logit.unwrap() > 0.25);
+        assert_eq!(attr.channels[1].positive_share, 1.0);
     }
 }

@@ -85,13 +85,21 @@ fn validate_axis(ps: &PunctumStore, raw: Option<&str>) -> Result<String, Respons
         title = "punctumd",
         description = "Punctum — standalone non-verbal preference engine for Subtexture. Rapid 1-up/2-up/4-up choice trials, feature-space gray-zone discovery, cross-squaddie dual-baseline scoring (`globalScore` + `storePercentile`), and non-blocking forward prompt advice."
     ),
-    paths(health, whoami, list_stores, get_axes, get_status, post_rescore, get_queue, post_trial, post_reject, advise, sparql_get, sparql_post),
+    paths(health, whoami, list_stores, get_axes, get_status, post_rescore, get_queue, post_trial, post_reject, get_wins, get_attribution, post_attribution, advise, sparql_get, sparql_post),
     components(schemas(
         ErrorBody,
         AxesResponse,
         crate::store::AxisSummary,
         StatusResponse,
         crate::store::AxisStatus,
+        crate::store::WinsResponse,
+        crate::store::WinRow,
+        crate::store::DefeatedCandidate,
+        crate::probe::ImageAttribution,
+        crate::probe::ChannelBreakdown,
+        AttributionBatchRequest,
+        AttributionPairInput,
+        AttributionBatchResponse,
         RescoreRequest,
         RescoreResponse,
         QueueResponse,
@@ -111,7 +119,8 @@ fn validate_axis(ps: &PunctumStore, raw: Option<&str>) -> Result<String, Respons
     tags(
         (name = "meta", description = "Daemon health, caller identity, store roster, and rescore status"),
         (name = "queue", description = "Active 60/20/20 + MMR trial slate queue"),
-        (name = "trials", description = "Record non-verbal preference trials and reject broken renders"),
+        (name = "trials", description = "Record non-verbal preference trials, query winning pairs, and reject broken renders"),
+        (name = "attribution", description = "Per-channel additive score breakdown across scene, composition, light-color, pose-framing, identity, and expression"),
         (name = "advise", description = "Non-blocking pre-render prompt advisory"),
         (name = "query", description = "SPARQL + SERVICE punctum:score over a store")
     )
@@ -129,6 +138,8 @@ pub fn router(app: Shared) -> Router {
         .route("/punctum/{org}/{store}/rescore", post(post_rescore))
         .route("/punctum/{org}/{store}/queue", get(get_queue))
         .route("/punctum/{org}/{store}/trials", post(post_trial))
+        .route("/punctum/{org}/{store}/wins", get(get_wins))
+        .route("/punctum/{org}/{store}/attribution", get(get_attribution).post(post_attribution))
         .route("/punctum/{org}/{store}/reject", post(post_reject))
         .route("/punctum/{org}/{store}/advise", post(advise))
         .route("/punctum/{org}/{store}/sparql", get(sparql_get).post(sparql_post))
@@ -706,6 +717,198 @@ async fn post_reject(
     match res {
         Ok(Ok(resp)) => Json(resp).into_response(),
         Ok(Err((code, msg))) => error(code, msg),
+        Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+#[derive(Deserialize, utoipa::IntoParams)]
+#[serde(rename_all = "camelCase")]
+#[into_params(parameter_in = Query)]
+pub struct WinsParams {
+    /// Axis slug (`punctum`, `arousal`, `aesthetic`, `narrative`, `emotional-intensity`, `technical`). Defaults to `punctum`.
+    #[serde(default)]
+    pub axis: Option<String>,
+    /// Optional Pan store filter (`org/store`, e.g. `7r1pl3f0rc3/s3lk13`).
+    #[serde(default)]
+    pub pan_store: Option<String>,
+    /// Optional trial layout filter (`solo`, `duel`, `trio`, `quad`).
+    #[serde(default)]
+    pub format: Option<TrialFormat>,
+    /// Optional upper bound on decisionMilliseconds (e.g. `2500` for fast gut-level choices).
+    #[serde(default)]
+    pub max_ms: Option<i64>,
+    /// Sort order: `recent` (default, newest first), `fastest`, or `score`.
+    #[serde(default)]
+    pub sort: Option<String>,
+    #[serde(default = "default_wins_limit")]
+    pub limit: usize,
+}
+
+fn default_wins_limit() -> usize {
+    500
+}
+
+#[utoipa::path(
+    get,
+    path = "/punctum/{org}/{store}/wins",
+    tag = "trials",
+    params(
+        ("org" = String, Path, description = "judge org"),
+        ("store" = String, Path, description = "judge store"),
+        WinsParams
+    ),
+    description = "Return non-AFK winning trials on an axis together with the defeated candidate images, decision latency, and live axis scores.",
+    responses((status = 200, body = crate::store::WinsResponse), (status = 400, body = ErrorBody), (status = 404, body = ErrorBody))
+)]
+async fn get_wins(
+    State(app): State<Shared>,
+    Path(id): Path<(String, String)>,
+    Query(q): Query<WinsParams>,
+) -> Response {
+    let ps = match find_store(&app, &id) {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    let axis = match validate_axis(&ps, q.axis.as_deref()) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    let resp = ps.winning_trials(
+        &axis,
+        q.pan_store.as_deref(),
+        q.format,
+        q.max_ms,
+        q.sort.as_deref(),
+        q.limit,
+    );
+    Json(resp).into_response()
+}
+
+#[derive(Deserialize, utoipa::IntoParams)]
+#[serde(rename_all = "camelCase")]
+#[into_params(parameter_in = Query)]
+pub struct AttributionParams {
+    /// Target Pan image IRI, `org/store/id`, or bare image id.
+    pub image: String,
+    /// Optional defeated/comparison image IRI, `org/store/id`, or bare image id for duel attribution.
+    #[serde(default)]
+    pub compare: Option<String>,
+    /// Axis slug (`punctum`, `arousal`, `aesthetic`, `narrative`, `emotional-intensity`, `technical`). Defaults to `punctum`.
+    #[serde(default)]
+    pub axis: Option<String>,
+    /// Optional Pan store (`org/store`) used when `image` or `compare` is passed as a bare id.
+    #[serde(default)]
+    pub pan_store: Option<String>,
+}
+
+#[derive(Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AttributionPairInput {
+    pub image_id: String,
+    #[serde(default)]
+    pub compare_image_id: Option<String>,
+}
+
+#[derive(Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AttributionBatchRequest {
+    #[serde(default)]
+    pub axis: Option<String>,
+    #[serde(default)]
+    pub pan_store: Option<String>,
+    pub items: Vec<AttributionPairInput>,
+}
+
+#[derive(Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AttributionBatchResponse {
+    pub axis: String,
+    pub items: Vec<crate::probe::ImageAttribution>,
+}
+
+#[utoipa::path(
+    get,
+    path = "/punctum/{org}/{store}/attribution",
+    tag = "attribution",
+    params(
+        ("org" = String, Path, description = "judge org"),
+        ("store" = String, Path, description = "judge store"),
+        AttributionParams
+    ),
+    description = "Decompose one image's score (or a winner-vs-loser duel delta) into additive log-odds across scene, composition, light-color, pose-framing, identity, and expression.",
+    responses((status = 200, body = crate::probe::ImageAttribution), (status = 400, body = ErrorBody), (status = 404, body = ErrorBody))
+)]
+async fn get_attribution(
+    State(app): State<Shared>,
+    Path(id): Path<(String, String)>,
+    Query(q): Query<AttributionParams>,
+) -> Response {
+    let ps = match find_store(&app, &id) {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    let axis = match validate_axis(&ps, q.axis.as_deref()) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    let pan = Arc::clone(&app.pan);
+    let pairs = vec![(q.image, q.compare)];
+    let hint = q.pan_store;
+    let res = tokio::task::spawn_blocking(move || {
+        ps.attribute_items_via_pan(&pan, &axis, hint.as_deref(), &pairs)
+    })
+    .await;
+    match res {
+        Ok(Ok(mut items)) if !items.is_empty() => Json(items.remove(0)).into_response(),
+        Ok(Ok(_)) => error(StatusCode::BAD_REQUEST, "empty attribution result"),
+        Ok(Err(e)) => error(StatusCode::BAD_REQUEST, e),
+        Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+#[utoipa::path(
+    post,
+    path = "/punctum/{org}/{store}/attribution",
+    tag = "attribution",
+    request_body = AttributionBatchRequest,
+    description = "Batch per-channel attribution for multiple images or winner-vs-loser pairs in one Pan vector fetch.",
+    responses((status = 200, body = AttributionBatchResponse), (status = 400, body = ErrorBody), (status = 404, body = ErrorBody))
+)]
+async fn post_attribution(
+    State(app): State<Shared>,
+    Path(id): Path<(String, String)>,
+    Json(req): Json<AttributionBatchRequest>,
+) -> Response {
+    let ps = match find_store(&app, &id) {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    let axis = match validate_axis(&ps, req.axis.as_deref()) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    if req.items.is_empty() {
+        return error(StatusCode::BAD_REQUEST, "items must not be empty");
+    }
+    let pan = Arc::clone(&app.pan);
+    let pairs: Vec<(String, Option<String>)> = req
+        .items
+        .into_iter()
+        .map(|it| (it.image_id, it.compare_image_id))
+        .collect();
+    let hint = req.pan_store;
+    let axis_ret = axis.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        ps.attribute_items_via_pan(&pan, &axis, hint.as_deref(), &pairs)
+    })
+    .await;
+    match res {
+        Ok(Ok(items)) => Json(AttributionBatchResponse {
+            axis: axis_ret,
+            items,
+        })
+        .into_response(),
+        Ok(Err(e)) => error(StatusCode::BAD_REQUEST, e),
         Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
 }
