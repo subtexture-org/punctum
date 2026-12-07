@@ -150,21 +150,68 @@ fn expand_tilde(raw: &str) -> PathBuf {
     PathBuf::from(raw)
 }
 
-/// Discover soul/store folders from `~/.config/pan/config.yml` (used by `punctumd`
-/// to make sure `7r1pl3f0rc3/goodlux` is mounted as a Punctum store).
+#[derive(Deserialize)]
+struct SharedStoresToml {
+    #[serde(default)]
+    stores: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct PanSearchRequest<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    store: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    index: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    text: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    vector: Option<&'a [f32]>,
+    k: usize,
+}
+
+#[derive(Deserialize)]
+struct PanSearchResponse {
+    #[serde(default)]
+    hits: Vec<PanSearchHit>,
+}
+
+#[derive(Deserialize)]
+struct PanSearchHit {
+    id: String,
+    score: f64,
+}
+
+/// Discover soul/store folders from Subtexture `stores.toml` (when present) and
+/// `~/.config/pan/config.yml` so operator/judge stores without active Git repos
+/// are mounted alongside Syrinx stores.
 pub fn discover_pan_stores_from_config() -> Vec<PanStoreDir> {
     let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
         return Vec::new();
     };
+    let mut raw_entries: Vec<String> = Vec::new();
+    if let Ok(paths) = tessera::SubtexturePaths::from_env() {
+        let stores_toml = paths.stores_registry_file();
+        if let Ok(text) = fs::read_to_string(&stores_toml) {
+            if let Ok(parsed) = toml::from_str::<SharedStoresToml>(&text) {
+                raw_entries.extend(parsed.stores);
+            }
+        }
+        let pan_toml = paths.app_config_file("pan");
+        if let Ok(text) = fs::read_to_string(&pan_toml) {
+            if let Ok(parsed) = toml::from_str::<SharedStoresToml>(&text) {
+                raw_entries.extend(parsed.stores);
+            }
+        }
+    }
     let cfg_path = home.join(".config/pan/config.yml");
-    let Ok(raw) = fs::read_to_string(&cfg_path) else {
-        return Vec::new();
-    };
-    let Ok(parsed) = serde_yaml::from_str::<PanConfigYml>(&raw) else {
-        return Vec::new();
-    };
+    if let Ok(raw) = fs::read_to_string(&cfg_path) {
+        if let Ok(parsed) = serde_yaml::from_str::<PanConfigYml>(&raw) {
+            raw_entries.extend(parsed.stores);
+        }
+    }
     let mut out = Vec::new();
-    for entry in parsed.stores {
+    let mut seen = std::collections::HashSet::new();
+    for entry in raw_entries {
         let path = expand_tilde(&entry);
         if !path.exists() {
             continue;
@@ -183,11 +230,13 @@ pub fn discover_pan_stores_from_config() -> Vec<PanStoreDir> {
         else {
             continue;
         };
-        out.push(PanStoreDir {
-            org,
-            store,
-            root: path,
-        });
+        if seen.insert((org.clone(), store.clone())) {
+            out.push(PanStoreDir {
+                org,
+                store,
+                root: path,
+            });
+        }
     }
     out
 }
@@ -583,6 +632,57 @@ impl PanClient {
             .error_for_status()?
             .json::<PanScoreResponse>()?;
         Ok(resp)
+    }
+
+    /// Search nearest archive images in `pand` by either text (embedded via `pand`'s
+    /// configured embedder) or a pre-computed primary vector, returning `(canonical_iri, similarity)`.
+    pub fn search_neighbors(
+        &self,
+        pan_store: Option<&str>,
+        text: Option<&str>,
+        vector: Option<&[f32]>,
+        k: usize,
+    ) -> anyhow::Result<Vec<(String, f64)>> {
+        let url = format!("{}/pan/search", self.pan_url);
+        let body = PanSearchRequest {
+            store: pan_store,
+            index: Some(self.primary_index()),
+            text,
+            vector,
+            k: k.clamp(1, 100),
+        };
+        let resp = self
+            .client
+            .post(&url)
+            .json(&body)
+            .send()?
+            .error_for_status()?
+            .json::<PanSearchResponse>()?;
+
+        let fallback_store: Option<(String, String)> = pan_store.and_then(|s| {
+            let mut parts = s.split('/');
+            let o = parts.next()?.trim();
+            let n = parts.next()?.trim();
+            (!o.is_empty() && !n.is_empty()).then(|| (o.to_string(), n.to_string()))
+        });
+
+        let mut out = Vec::with_capacity(resp.hits.len());
+        for h in resp.hits {
+            let raw = h.id.trim().trim_start_matches('<').trim_end_matches('>');
+            let iri = if raw.starts_with("https://repolex.ai/") {
+                raw.to_string()
+            } else if let Some(bare) = raw.rsplit('/').next() {
+                if let Some((ref o, ref s)) = fallback_store {
+                    canonical_image_iri(o, s, bare)
+                } else {
+                    raw.to_string()
+                }
+            } else {
+                raw.to_string()
+            };
+            out.push((iri, h.score));
+        }
+        Ok(out)
     }
 }
 

@@ -1,6 +1,6 @@
 [package]
 name = "punctum"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Punctum — standalone non-verbal preference engine for Subtexture: rapid 1-up/2-up/4-up trials, feature-space gray-zone discovery, cross-squaddie dual-baseline scoring, and non-blocking prompt advice."
 license = "Apache-2.0"
@@ -19,8 +19,8 @@ name = "punctum"
 path = "src/bin/punctum.rs"
 
 [dependencies]
-# Shared identity check across Subtexture daemons (pand, raveld, horaed, syrinx).
-tessera = { git = "https://github.com/repolex-ai/tessera", rev = "1142eb66066624ebfa405b7679b3731e72b8fc4f" }
+# Shared identity and path resolution across Subtexture daemons (pand, raveld, horaed, syrinx).
+tessera = { git = "https://github.com/repolex-ai/tessera", rev = "c0efb51917fb0f2022d4349df2dd6040e6f8edcf" }
 # Oxigraph 0.5.6 with RDF 1.2 triple terms for candidate slotIndex / priorScore annotations.
 oxigraph = { version = "0.5.6", features = ["rdf-12"] }
 spargebra = { version = "0.4.6", features = ["sparql-12"] }

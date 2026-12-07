@@ -8,6 +8,7 @@ Roland Barthes separated *studium* (the culturally nameable subject of an image)
 
 ```text
 punctum/
+├── LICENSE                  # Apache-2.0
 ├── Cargo.toml               # Rust workspace crate (`punctum` lib + `punctumd` daemon + `punctum` CLI)
 ├── README.md                # Overview, quickstart, and Subtexture endpoints
 ├── ontology/
@@ -17,12 +18,12 @@ punctum/
 │   └── ARCHITECTURE.md      # Math, active gray-zone sampling, prior research, & cross-judge experiments
 └── src/
     ├── lib.rs               # Compiled-in ontology + calamus OWL 2 QL query rewrite index
-    ├── config.rs            # ~/.config/punctum/config.toml (port 7406, syrinx_url, pan_url, identity)
+    ├── config.rs            # ~/.config/subtexture/punctum/config.toml (fallback ~/.config/punctum/config.toml)
     ├── model.rs             # Plackett-Luce slates, Bernoulli solo threshold, 2-term decay, velocity
-    ├── vectors.rs           # Read-only mmap over Pan's qwen3-vl-embedding-2b usearch indexes + f16 cache
-    ├── probe.rs             # 5-head bootstrap L2 linear ensemble + 60/20/20 MMR active slate sampler
-    ├── store.rs             # Append-only .nq ledger + Oxigraph + live `SERVICE punctum:score`
-    ├── http.rs              # Axum 0.8 + utoipa Swagger UI + tessera bearer auth
+    ├── vectors.rs           # HTTP client over Pan's /vectors, /score, and /search routes (zero local vector copy)
+    ├── probe.rs             # Unit-block-v2 balanced 6-channel 5-head L2 linear ensemble + 5-fold CV + 60/20/20 MMR
+    ├── store.rs             # Append-only .nq ledger (with Oxigraph rebuild) + live `SERVICE punctum:score`
+    ├── http.rs              # Axum 0.8 + utoipa Swagger UI + tessera bearer auth + 2h rolling telemetry
     └── bin/
         ├── punctumd.rs      # Always-on daemon (`127.0.0.1:7406`)
         └── punctum.rs       # CLI controller (`punctum start | stop | status`)
@@ -36,20 +37,24 @@ punctum/
    - Ephemeral per-image float scores (`globalScore`, `storePercentile`, `uncertainty`) live in memory/sidecars and join directly inside SPARQL via `SERVICE punctum:score` — zero RocksDB churn across 250k–1M images.
 3. **Dual-baseline normalization (`globalScore` + `storePercentile`):** Grades every image and draft prompt both pool-wide (`globalScore`) and within each squaddie's own craft distribution (`storePercentile`) so specialized agents aren't penalized against portrait specialists.
 4. **Non-blocking forward advisor (`POST /punctum/{org}/{store}/advise`):** Strictly advisory and ignorable, with explicit **novelty protection** (`uncharted` prompts receive zero rewrite pressure so creative exploration never collapses).
-5. **Soul vs. Substrate factorial experiments:** Frozen `Experiment -> Stimulus -> Run -> Trial` batteries replay identical slates across `goodlux`, embodied souls (`s3lk13-on-opus`, `spacegoat-on-opus`), and zero-context `bare-substrate` controls (`baseline-on-opus`).
+5. **Familiar vs. Substrate factorial experiments:** Frozen `Experiment -> Stimulus -> Run -> Trial` batteries replay identical slates across human operators, embodied familiars (`owl-on-opus`, `crow-on-opus`), and zero-context `bare-substrate` controls (`baseline-on-opus`).
 
 ## HTTP Surface (`127.0.0.1:7406`)
 
 | Method & Route | Purpose |
 |---|---|
-| `GET /punctum/health` | Daemon status, Pan URL, trial & scored-image counts per store |
+| `GET /punctum/health` | Daemon status, `last2h` 24-bucket rolling telemetry, Pan URL, trial & scored-image counts |
 | `GET /punctum/whoami` | Caller identity verified via `tessera` |
-| `GET /punctum/stores` | Registered `{org}/{store}` Punctum stores |
+| `GET /punctum/stores` | Registered `{org}/{store}` Punctum stores (`org`, `store`, `base`, `folder`, `as_of`) |
+| `GET /punctum/{org}/{store}/axes` | Configured preference axes with trial count, `probeScaling`, and held-out 5-fold `cvAccuracy` / `cvPairs` |
+| `GET /punctum/{org}/{store}/status` | Rescore timestamps, next rescore threshold, `probeScaling`, and 5-fold CV reliability per axis |
+| `POST /punctum/{org}/{store}/rescore` | Retrain balanced `unit-block-v2` probes and rescore Pan archives (`axis` optional) |
 | `GET /punctum/{org}/{store}/queue` | Active 60/20/20 + MMR slates (`format=solo\|duel\|quad`, `limit`, `panStore`, `setId`) |
 | `POST /punctum/{org}/{store}/trials` | Record an immutable `solo` (1-up), `duel` (2-up), or `quad` (4-up) trial |
 | `GET /punctum/{org}/{store}/wins` | Winning trials with defeated candidate pairs, decision latency, and live scores (`axis`, `panStore`, `format`, `maxMs`, `sort`, `limit`) |
 | `GET\|POST /punctum/{org}/{store}/attribution` | Additive per-channel log-odds breakdown (`scene`, `composition`, `light-color`, `pose-framing`, `identity`, `expression`) for one image or a winner-vs-loser duel |
-| `POST /punctum/{org}/{store}/reject` | Mark a broken render `pan:isRejected true` in `pand`, purge it from `/queue` without recording a taste trial, and return a fresh replacement slate |
+| `POST /punctum/{org}/{store}/score-text` | Estimate where a draft text seed (prompt + caption) lands on an axis's `storePercentile` and `globalScore` scale via nearest visual neighbors |
+| `POST /punctum/{org}/{store}/reject` | Mark a broken render `pan:isRejected true` in `pand`, purge it from `/queue` without recording a preference trial, and return a fresh replacement slate |
 | `POST /punctum/{org}/{store}/advise` | Non-blocking pre-render prompt check with novelty protection |
 | `GET\|POST /punctum/{org}/{store}/sparql` | Read-only SPARQL (rewritten via `calamus`) + `SERVICE punctum:score` |
 | `GET /punctum/swagger-ui` | Live OpenAPI / Swagger documentation |
