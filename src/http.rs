@@ -34,6 +34,119 @@ pub struct App {
     pub keyring: tessera::Keyring,
     pub started: DateTime<FixedOffset>,
     pub pan_url: String,
+    pub port: u16,
+    pub telemetry: Telemetry2h,
+}
+
+const BUCKETS_2H: usize = 24;
+const BUCKET_SECS: u64 = 300;
+const MAX_SAMPLES_PER_BUCKET: usize = 128;
+
+#[derive(Clone, Default)]
+struct TelemetryBucket {
+    epoch_bucket: u64,
+    processed: u64,
+    failed: u64,
+    latencies_ms: Vec<f64>,
+}
+
+/// Lock-light rolling 2-hour (`24 × 5-minute` bucket) operational counter window
+/// exposed purely from memory on `GET /punctum/health`.
+pub struct Telemetry2h {
+    inner: std::sync::Mutex<[TelemetryBucket; BUCKETS_2H]>,
+}
+
+impl Default for Telemetry2h {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Telemetry2h {
+    pub fn new() -> Self {
+        Self {
+            inner: std::sync::Mutex::new(std::array::from_fn(|_| TelemetryBucket::default())),
+        }
+    }
+
+    pub fn record(&self, ok: bool, elapsed_ms: f64) {
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let b_id = now_secs / BUCKET_SECS;
+        let slot = (b_id as usize) % BUCKETS_2H;
+        if let Ok(mut arr) = self.inner.lock() {
+            let b = &mut arr[slot];
+            if b.epoch_bucket != b_id {
+                b.epoch_bucket = b_id;
+                b.processed = 0;
+                b.failed = 0;
+                b.latencies_ms.clear();
+            }
+            if ok {
+                b.processed += 1;
+            } else {
+                b.failed += 1;
+            }
+            if b.latencies_ms.len() < MAX_SAMPLES_PER_BUCKET {
+                b.latencies_ms.push(elapsed_ms);
+            }
+        }
+    }
+
+    pub fn snapshot_json(&self) -> serde_json::Value {
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let cur_b = now_secs / BUCKET_SECS;
+        let first_b = cur_b.saturating_sub((BUCKETS_2H as u64) - 1);
+        let mut processed = vec![0_u64; BUCKETS_2H];
+        let mut failed = vec![0_u64; BUCKETS_2H];
+        let mut samples: Vec<f64> = Vec::new();
+
+        if let Ok(arr) = self.inner.lock() {
+            for (idx, b_id) in (first_b..=cur_b).enumerate() {
+                let slot = (b_id as usize) % BUCKETS_2H;
+                let b = &arr[slot];
+                if b.epoch_bucket == b_id {
+                    processed[idx] = b.processed;
+                    failed[idx] = b.failed;
+                    samples.extend_from_slice(&b.latencies_ms);
+                }
+            }
+        }
+
+        samples.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let (mean_ms, p95_ms, max_ms) = if samples.is_empty() {
+            (0.0, 0.0, 0.0)
+        } else {
+            let mean = samples.iter().sum::<f64>() / (samples.len() as f64);
+            let p95_idx = (((samples.len() - 1) as f64) * 0.95).round() as usize;
+            let p95 = samples[p95_idx.min(samples.len() - 1)];
+            let max = *samples.last().unwrap_or(&0.0);
+            (
+                (mean * 100.0).round() / 100.0,
+                (p95 * 100.0).round() / 100.0,
+                (max * 100.0).round() / 100.0,
+            )
+        };
+        let tot_proc: u64 = processed.iter().sum();
+        let tot_fail: u64 = failed.iter().sum();
+
+        serde_json::json!({
+            "bucketStartEpoch": first_b * BUCKET_SECS,
+            "bucketSeconds": BUCKET_SECS,
+            "processed": tot_proc,
+            "failed": tot_fail,
+            "meanMs": mean_ms,
+            "p95Ms": p95_ms,
+            "maxMs": max_ms,
+            "processedBuckets": processed,
+            "failedBuckets": failed,
+        })
+    }
 }
 
 pub type Shared = Arc<App>;
@@ -85,7 +198,7 @@ fn validate_axis(ps: &PunctumStore, raw: Option<&str>) -> Result<String, Respons
         title = "punctumd",
         description = "Punctum — standalone non-verbal preference engine for Subtexture. Rapid 1-up/2-up/4-up choice trials, feature-space gray-zone discovery, cross-squaddie dual-baseline scoring (`globalScore` + `storePercentile`), and non-blocking forward prompt advice."
     ),
-    paths(health, whoami, list_stores, get_axes, get_status, post_rescore, get_queue, post_trial, post_reject, get_wins, get_attribution, post_attribution, advise, sparql_get, sparql_post),
+    paths(health, whoami, list_stores, get_axes, get_status, post_rescore, get_queue, post_trial, post_reject, get_wins, get_attribution, post_attribution, post_score_text, advise, sparql_get, sparql_post),
     components(schemas(
         ErrorBody,
         AxesResponse,
@@ -95,11 +208,14 @@ fn validate_axis(ps: &PunctumStore, raw: Option<&str>) -> Result<String, Respons
         crate::store::WinsResponse,
         crate::store::WinRow,
         crate::store::DefeatedCandidate,
+        crate::store::TextScoreEstimate,
+        crate::store::TextNeighborScore,
         crate::probe::ImageAttribution,
         crate::probe::ChannelBreakdown,
         AttributionBatchRequest,
         AttributionPairInput,
         AttributionBatchResponse,
+        ScoreTextRequest,
         RescoreRequest,
         RescoreResponse,
         QueueResponse,
@@ -140,6 +256,7 @@ pub fn router(app: Shared) -> Router {
         .route("/punctum/{org}/{store}/trials", post(post_trial))
         .route("/punctum/{org}/{store}/wins", get(get_wins))
         .route("/punctum/{org}/{store}/attribution", get(get_attribution).post(post_attribution))
+        .route("/punctum/{org}/{store}/score-text", post(post_score_text))
         .route("/punctum/{org}/{store}/reject", post(post_reject))
         .route("/punctum/{org}/{store}/advise", post(advise))
         .route("/punctum/{org}/{store}/sparql", get(sparql_get).post(sparql_post))
@@ -147,8 +264,30 @@ pub fn router(app: Shared) -> Router {
             utoipa_swagger_ui::SwaggerUi::new("/punctum/swagger-ui")
                 .url("/punctum/api-docs/openapi.json", ApiDoc::openapi()),
         )
+        .layer(axum::middleware::from_fn_with_state(app.clone(), track_telemetry))
         .layer(axum::middleware::from_fn_with_state(app.clone(), identify))
         .with_state(app)
+}
+
+async fn track_telemetry(
+    State(app): State<Shared>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let path = req.uri().path().to_string();
+    let method = req.method().clone();
+    let is_work = method == axum::http::Method::POST
+        || path.ends_with("/queue")
+        || path.ends_with("/attribution")
+        || path.ends_with("/sparql");
+    let t0 = std::time::Instant::now();
+    let resp = next.run(req).await;
+    if is_work {
+        let ok = resp.status().is_success();
+        app.telemetry
+            .record(ok, t0.elapsed().as_secs_f64() * 1000.0);
+    }
+    resp
 }
 
 async fn identify(
@@ -203,19 +342,37 @@ async fn health(State(app): State<Shared>) -> Response {
         .iter()
         .map(|s| {
             let scored = s.scores.read().map(|m| m.len()).unwrap_or(0);
+            let trials = s.trial_count();
+            let last_rescore = s
+                .rescore_status
+                .read()
+                .ok()
+                .and_then(|m| m.get("punctum").map(|r| r.last_full_rescore_at.clone()));
             serde_json::json!({
                 "org": s.org,
                 "store": s.name,
-                "trials": s.trial_count(),
+                "trials": trials,
                 "scoredImages": scored,
+                "as_of": {
+                    "trials": trials,
+                    "scoredImages": scored,
+                    "lastFullRescoreAt": last_rescore,
+                    "probeScaling": crate::probe::PROBE_SCALING_VERSION,
+                },
             })
         })
         .collect();
     Json(serde_json::json!({
+        "ok": true,
         "service": "punctumd",
         "version": env!("CARGO_PKG_VERSION"),
+        "port": app.port,
         "started": app.started.to_rfc3339(),
+        "startedAt": app.started.to_rfc3339(),
+        "authMode": "permissive",
+        "probeScaling": crate::probe::PROBE_SCALING_VERSION,
         "panUrl": app.pan_url,
+        "last2h": app.telemetry.snapshot_json(),
         "vectorPool": {
             "mode": "pan-remote",
             "configuredEmbeddings": app.pan.embeddings(),
@@ -728,7 +885,7 @@ pub struct WinsParams {
     /// Axis slug (`punctum`, `arousal`, `aesthetic`, `narrative`, `emotional-intensity`, `technical`). Defaults to `punctum`.
     #[serde(default)]
     pub axis: Option<String>,
-    /// Optional Pan store filter (`org/store`, e.g. `7r1pl3f0rc3/s3lk13`).
+    /// Optional Pan store filter (`org/store`, e.g. `acme/maker`).
     #[serde(default)]
     pub pan_store: Option<String>,
     /// Optional trial layout filter (`solo`, `duel`, `trio`, `quad`).
@@ -915,6 +1072,91 @@ async fn post_attribution(
 
 #[derive(Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
+pub struct ScoreTextRequest {
+    /// Draft prompt and/or caption text to embed via `pand` and score against nearest archive neighbors.
+    #[serde(default)]
+    pub text: Option<String>,
+    /// Optional pre-computed primary-index vector (alternative to `text` for offline callers).
+    #[serde(default)]
+    pub vector: Option<Vec<f32>>,
+    /// Preference axis (`punctum`, `arousal`, `aesthetic`, `narrative`, `emotional-intensity`, `technical`). Defaults to `punctum`.
+    #[serde(default)]
+    pub axis: Option<String>,
+    /// Optional Pan store scope (`org/store`, e.g. `acme/maker`). Omit to search across Pan's default/all store scope.
+    #[serde(default)]
+    pub pan_store: Option<String>,
+    /// Number of nearest visual neighbors (`1..=64`, default `16`) used to estimate archive percentile.
+    #[serde(default = "default_score_text_k")]
+    pub k: usize,
+}
+
+fn default_score_text_k() -> usize {
+    16
+}
+
+#[utoipa::path(
+    post,
+    path = "/punctum/{org}/{store}/score-text",
+    tag = "advise",
+    params(
+        ("org" = String, Path, description = "judge org"),
+        ("store" = String, Path, description = "judge store"),
+    ),
+    request_body = ScoreTextRequest,
+    description = "Estimate where a draft text seed (prompt + caption) lands on an axis's `storePercentile` and `globalScore` scale before rendering, using similarity-weighted nearest visual neighbors in `pand` to bridge the text-to-image modality gap.",
+    responses(
+        (status = 200, body = crate::store::TextScoreEstimate),
+        (status = 400, body = ErrorBody),
+        (status = 404, body = ErrorBody),
+        (status = 502, body = ErrorBody)
+    )
+)]
+async fn post_score_text(
+    State(app): State<Shared>,
+    Path(id): Path<(String, String)>,
+    Json(req): Json<ScoreTextRequest>,
+) -> Response {
+    let ps = match find_store(&app, &id) {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    let axis = match validate_axis(&ps, req.axis.as_deref()) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    let has_text = req.text.as_ref().is_some_and(|t| !t.trim().is_empty());
+    let has_vec = req.vector.as_ref().is_some_and(|v| !v.is_empty());
+    if has_text == has_vec {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "provide exactly one of non-empty 'text' or 'vector'",
+        );
+    }
+    let pan = Arc::clone(&app.pan);
+    let text = req.text;
+    let vector = req.vector;
+    let pan_store = req.pan_store;
+    let k = req.k;
+    let res = tokio::task::spawn_blocking(move || {
+        ps.score_text_via_pan(
+            &pan,
+            &axis,
+            pan_store.as_deref(),
+            text.as_deref(),
+            vector.as_deref(),
+            k,
+        )
+    })
+    .await;
+    match res {
+        Ok(Ok(est)) => Json(est).into_response(),
+        Ok(Err(e)) => error(StatusCode::BAD_GATEWAY, format!("text neighbor lookup failed: {e}")),
+        Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+#[derive(Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
 pub struct AdviseRequest {
     pub author_store: String,
     pub prompt: String,
@@ -960,9 +1202,68 @@ async fn advise(
         Ok(s) => s,
         Err(r) => return r,
     };
+    let axis = req
+        .axis_id
+        .as_deref()
+        .map(crate::store::canonical_axis_slug)
+        .unwrap_or_else(|| "punctum".to_string());
     let judged = ps.scores.read().map(|m| m.len()).unwrap_or(0);
-    // Creativity protection rule: when few images have been judged or prompt sits in
-    // uncharted territory, return `uncharted` with zero rewrite pressure.
+    if judged >= 10 && !req.prompt.trim().is_empty() {
+        let pan = Arc::clone(&app.pan);
+        let ps_bg = Arc::clone(&ps);
+        let prompt = req.prompt.clone();
+        let author_store = (!req.author_store.trim().is_empty()).then(|| req.author_store.clone());
+        let axis_bg = axis.clone();
+        if let Ok(Ok(est)) = tokio::task::spawn_blocking(move || {
+            ps_bg.score_text_via_pan(&pan, &axis_bg, author_store.as_deref(), Some(&prompt), None, 16)
+        })
+        .await
+        {
+            if let Some(pct) = est.predicted_store_percentile {
+                let status = if est.novelty > 0.45 {
+                    "uncharted"
+                } else if pct >= 0.75 {
+                    "known_peak"
+                } else if pct <= 0.25 {
+                    "known_valley"
+                } else {
+                    "gray_zone"
+                };
+                let higher: Vec<String> = est
+                    .neighbors
+                    .iter()
+                    .filter(|n| n.store_percentile >= 0.75)
+                    .take(3)
+                    .map(|n| n.image_id.clone())
+                    .collect();
+                let lower: Vec<String> = est
+                    .neighbors
+                    .iter()
+                    .filter(|n| n.store_percentile <= 0.25)
+                    .take(3)
+                    .map(|n| n.image_id.clone())
+                    .collect();
+                return Json(AdviseResponse {
+                    advisory_status: status.into(),
+                    non_blocking: true,
+                    predicted_global_score: est.predicted_global_score,
+                    predicted_store_percentile: Some(pct),
+                    novelty: est.novelty,
+                    why: format!(
+                        "Estimated from {} visual neighbors on axis '{}' (novelty {:.2}); advisory is non-blocking.",
+                        est.matched_neighbors, axis, est.novelty
+                    ),
+                    contrastive_hints: ContrastiveHints {
+                        associated_with_lower_scores: lower,
+                        associated_with_higher_neighbors: higher,
+                    },
+                })
+                .into_response();
+            }
+        }
+    }
+    // Creativity protection fallback: when few images have been judged, embedder is
+    // unavailable, or prompt sits in uncharted territory, return `uncharted` with zero rewrite pressure.
     Json(AdviseResponse {
         advisory_status: "uncharted".into(),
         non_blocking: true,
@@ -1009,7 +1310,7 @@ async fn sparql_get(
     post,
     path = "/punctum/{org}/{store}/sparql",
     tag = "query",
-    description = "Read-only SPARQL 1.2 endpoint over a judge's Punctum Oxigraph store, with virtual `SERVICE punctum:score` joining live in-memory taste scores (`punctum:globalScore`, `punctum:storePercentile`, `punctum:uncertainty`). Prefixes `punctum:`, `subtexture:`, `pan:`, `rdf:`, `rdfs:`, `xsd:` are pre-bound.\n\n**Example 1 — Score for one image IRI (returns empty bindings if unscored or rejected; wrap in OPTIONAL for a fallback):**\n```sparql\nSELECT ?g ?p ?u WHERE {\n  SERVICE punctum:score {\n    <https://repolex.ai/7r1pl3f0rc3/s3lk13/pan/Image/EXAMPLE> punctum:globalScore ?g ;\n      punctum:storePercentile ?p ;\n      punctum:uncertainty ?u .\n  }\n}\n```\n\n**Example 2 — Top 20 highest-scoring images:**\n```sparql\nSELECT ?img ?g ?p ?u WHERE {\n  SERVICE punctum:score {\n    ?img punctum:globalScore ?g ; punctum:storePercentile ?p ; punctum:uncertainty ?u .\n  }\n} ORDER BY DESC(?g) LIMIT 20\n```\n\n**Example 3 — Count recorded trials:**\n```sparql\nSELECT (COUNT(?t) AS ?trials) WHERE { ?t a punctum:Trial }\n```",
+    description = "Read-only SPARQL 1.2 endpoint over a judge's Punctum Oxigraph store, with virtual `SERVICE punctum:score` joining live in-memory preference scores (`punctum:globalScore`, `punctum:storePercentile`, `punctum:uncertainty`, optional `punctum:axis`). Prefixes `punctum:`, `subtexture:`, `pan:`, `rdf:`, `rdfs:`, `xsd:` are pre-bound.\n\n**Example 1 — Score for one image IRI (returns empty bindings if unscored or rejected; wrap in OPTIONAL for a fallback):**\n```sparql\nSELECT ?g ?p ?u WHERE {\n  SERVICE punctum:score {\n    <https://repolex.ai/acme/maker/pan/Image/EXAMPLE> punctum:globalScore ?g ;\n      punctum:storePercentile ?p ;\n      punctum:uncertainty ?u .\n  }\n}\n```\n\n**Example 2 — Top 20 highest-scoring images:**\n```sparql\nSELECT ?img ?g ?p ?u WHERE {\n  SERVICE punctum:score {\n    ?img punctum:globalScore ?g ; punctum:storePercentile ?p ; punctum:uncertainty ?u .\n  }\n} ORDER BY DESC(?g) LIMIT 20\n```\n\n**Example 3 — Count recorded trials:**\n```sparql\nSELECT (COUNT(?t) AS ?trials) WHERE { ?t a punctum:Trial }\n```",
     params(
         ("org" = String, Path, description = "the store's org"),
         ("store" = String, Path, description = "the store's username")

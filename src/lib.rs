@@ -27,6 +27,9 @@ pub fn query_index() -> Result<calamus::Index, String> {
 }
 
 pub fn state_dir() -> PathBuf {
+    if let Ok(paths) = tessera::SubtexturePaths::from_env() {
+        return paths.app_state_dir("punctum");
+    }
     let home = std::env::var_os("HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| ".".into());
@@ -34,10 +37,20 @@ pub fn state_dir() -> PathBuf {
 }
 
 pub fn pid_file() -> PathBuf {
+    if let Ok(paths) = tessera::SubtexturePaths::from_env() {
+        if paths.is_subtexture_installed() {
+            return paths.pid_file("punctumd");
+        }
+    }
     state_dir().join("punctumd.pid")
 }
 
 pub fn log_file() -> PathBuf {
+    if let Ok(paths) = tessera::SubtexturePaths::from_env() {
+        if paths.is_subtexture_installed() {
+            return paths.log_file("punctumd");
+        }
+    }
     state_dir().join("punctumd.log")
 }
 

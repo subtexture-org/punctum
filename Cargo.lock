@@ -1277,7 +1277,7 @@ dependencies = [
 
 [[package]]
 name = "punctum"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -2023,8 +2023,8 @@ dependencies = [
 
 [[package]]
 name = "tessera"
-version = "0.1.1"
-source = "git+https://github.com/repolex-ai/tessera?rev=1142eb66066624ebfa405b7679b3731e72b8fc4f#1142eb66066624ebfa405b7679b3731e72b8fc4f"
+version = "0.1.2"
+source = "git+https://github.com/repolex-ai/tessera?rev=c0efb51917fb0f2022d4349df2dd6040e6f8edcf#c0efb51917fb0f2022d4349df2dd6040e6f8edcf"
 dependencies = [
  "base64 0.22.1",
  "ed25519-dalek",

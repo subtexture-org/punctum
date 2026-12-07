@@ -34,6 +34,13 @@ const TRAIN_EPOCHS: usize = 45;
 const TRAIN_LR: f32 = 0.25;
 const MMR_GAMMA: f64 = 0.4;
 const MIN_COSINE_DISTANCE: f32 = 0.04;
+/// Equalizes expected L2 block energy (`||z_m||_2 ~ BLOCK_NORM_SCALE`) across
+/// unit-norm L2 embeddings (`qwen3-vl`, `dinov3`) and standardized `raw` feature
+/// channels (`1 / sqrt(dim)`), preventing high-dimensional raw channels from
+/// drowning out scene and composition during gradient descent.
+pub const PROBE_SCALING_VERSION: &str = "unit-block-v2";
+const BLOCK_NORM_SCALE: f32 = 4.0;
+const CV_FOLDS: usize = 5;
 
 #[derive(Clone, Debug, Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
@@ -132,6 +139,9 @@ pub struct TrainedProbe {
     /// Ordered active index specs participating in this probe.
     index_specs: Vec<ProbeIndexSpec>,
     heads: Vec<MultiIndexLinearHead>,
+    scaling_version: String,
+    cv_accuracy: Option<f64>,
+    cv_pairs: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -180,6 +190,18 @@ impl TrainedProbe {
 
     pub fn index_specs(&self) -> &[ProbeIndexSpec] {
         &self.index_specs
+    }
+
+    pub fn scaling_version(&self) -> &str {
+        &self.scaling_version
+    }
+
+    pub fn cv_accuracy(&self) -> Option<f64> {
+        self.cv_accuracy
+    }
+
+    pub fn cv_pairs(&self) -> usize {
+        self.cv_pairs
     }
 
     /// Build the exact `indexes: [{ index, heads, optional?, present_bias? }]` + `bias`
@@ -292,12 +314,13 @@ impl TrainedProbe {
                 }
             }
             let mean_f32: Vec<f32> = mean.iter().map(|&m| m as f32).collect();
+            let block_factor = BLOCK_NORM_SCALE / (spec.dim.max(1) as f32).sqrt();
             let inv_std_f32: Vec<f32> = if count >= 2 {
                 m2.iter()
                     .map(|&s| {
                         let std = (s / (count as f64)).sqrt();
                         if std > 1e-6 {
-                            (1.0 / std) as f32
+                            ((1.0 / std) as f32) * block_factor
                         } else {
                             0.0_f32
                         }
@@ -325,7 +348,7 @@ impl TrainedProbe {
                             }
                             out.push(Some(z));
                         } else {
-                            out.push(Some(v.clone()));
+                            out.push(Some(v.iter().map(|&x| x * BLOCK_NORM_SCALE).collect()));
                         }
                     }
                     None => {
@@ -419,8 +442,9 @@ impl TrainedProbe {
                 }
             }
             let mut head = fit_single_multi_head(&active_specs, &examples, &mult);
-            // Fold raw-feature standardization `(x - mean) * inv_std` directly into
-            // exported weights and biases so `pand` scores raw vectors identically.
+            // Fold block-energy scaling (`(x - mean) * inv_std` for `raw` channels,
+            // `BLOCK_NORM_SCALE` for unit-norm L2 channels) directly into exported
+            // weights and biases so `pand` scores unscaled vectors identically.
             for (m, spec) in active_specs.iter().enumerate() {
                 if let Some((ref mean, ref inv_std)) = norm_stats[m] {
                     let mut offset = 0.0_f64;
@@ -434,6 +458,10 @@ impl TrainedProbe {
                         head.present_bias_by_index[m] = Some(pb + offset as f32);
                     } else {
                         head.bias += offset as f32;
+                    }
+                } else {
+                    for w_j in &mut head.weights_by_index[m] {
+                        *w_j *= BLOCK_NORM_SCALE;
                     }
                 }
                 // Record empirical mean raw logit across all training images (0.0 when optional index absent).
@@ -457,9 +485,14 @@ impl TrainedProbe {
             heads.push(head);
         }
 
+        let (cv_accuracy, cv_pairs) = compute_5fold_cv_accuracy(&active_specs, &examples);
+
         Some(Self {
             index_specs: active_specs,
             heads,
+            scaling_version: PROBE_SCALING_VERSION.to_string(),
+            cv_accuracy,
+            cv_pairs,
         })
     }
 
@@ -805,9 +838,11 @@ fn fit_single_multi_head(
             }
         }
 
+        let active_n = mult.iter().filter(|&&m| m > 0.0).count().max(1);
+        let size_factor = (250.0 / (active_n.max(25) as f32)).sqrt().clamp(1.0, 2.5);
         let step = TRAIN_LR / (1.0 + 0.04 * epoch as f32);
         for k in 0..n_idx {
-            let lambda = specs[k].l2_lambda;
+            let lambda = specs[k].l2_lambda * size_factor;
             for i in 0..specs[k].dim {
                 let g = grad_w[k][i] / total_w - lambda * w[k][i];
                 w[k][i] += step * g;
@@ -831,6 +866,89 @@ fn fit_single_multi_head(
         present_bias_by_index,
         baseline_logit_by_index: vec![0.0_f32; n_idx],
         bias: b,
+    }
+}
+
+/// Evaluate deterministic 5-fold cross-validated pairwise duel accuracy on held-out
+/// `Slate` trials so `/axes` and `/status` report an honest unseen reliability score.
+fn compute_5fold_cv_accuracy(
+    specs: &[ProbeIndexSpec],
+    examples: &[MultiTrainingExample],
+) -> (Option<f64>, usize) {
+    let slate_count = examples
+        .iter()
+        .filter(|ex| matches!(ex, MultiTrainingExample::Slate { .. }))
+        .count();
+    if slate_count < CV_FOLDS || examples.len() < CV_FOLDS {
+        return (None, 0);
+    }
+
+    let n = examples.len();
+    let mut order: Vec<usize> = (0..n).collect();
+    let mut rng = StdRng::seed_from_u64(0x5055_4E43_5F43_5601 ^ (n as u64));
+    order.shuffle(&mut rng);
+    let mut fold_of = vec![0_usize; n];
+    for (rank, &idx) in order.iter().enumerate() {
+        fold_of[idx] = rank % CV_FOLDS;
+    }
+
+    let mut correct = 0.0_f64;
+    let mut total_pairs = 0_usize;
+    let n_idx = specs.len();
+
+    for fold in 0..CV_FOLDS {
+        let mult: Vec<f32> = fold_of
+            .iter()
+            .map(|&f| if f == fold { 0.0_f32 } else { 1.0_f32 })
+            .collect();
+        if !mult.iter().any(|&m| m > 0.0) {
+            continue;
+        }
+        let head = fit_single_multi_head(specs, examples, &mult);
+        for (i, ex) in examples.iter().enumerate() {
+            if fold_of[i] != fold {
+                continue;
+            }
+            if let MultiTrainingExample::Slate {
+                candidates,
+                winner_idx,
+                ..
+            } = ex
+            {
+                let eval_cand = |c_vecs: &[Option<Vec<f32>>]| -> f32 {
+                    let mut u = head.bias;
+                    for k in 0..n_idx {
+                        if let Some(ref v) = c_vecs[k] {
+                            u += dot(&head.weights_by_index[k], v);
+                            if let Some(pb) = head.present_bias_by_index[k] {
+                                u += pb;
+                            }
+                        }
+                    }
+                    u
+                };
+                let win_u = eval_cand(&candidates[*winner_idx]);
+                for (c_idx, c_vecs) in candidates.iter().enumerate() {
+                    if c_idx == *winner_idx {
+                        continue;
+                    }
+                    let lose_u = eval_cand(c_vecs);
+                    total_pairs += 1;
+                    if win_u > lose_u {
+                        correct += 1.0;
+                    } else if (win_u - lose_u).abs() <= 1e-7 {
+                        correct += 0.5;
+                    }
+                }
+            }
+        }
+    }
+
+    if total_pairs == 0 {
+        (None, 0)
+    } else {
+        let acc = ((correct / (total_pairs as f64)) * 10000.0).round() / 10000.0;
+        (Some(acc), total_pairs)
     }
 }
 
@@ -1064,7 +1182,7 @@ mod tests {
         let mut iris_a = Vec::new();
         let mut iris_b = Vec::new();
         for i in 0..10 {
-            let iri = format!("https://repolex.ai/7r1pl3f0rc3/s3lk13/pan/Image/a{i}");
+            let iri = format!("https://repolex.ai/acme/maker/pan/Image/a{i}");
             let mut q = vec![1.0, 0.05 * i as f32, 0.0, 0.0];
             l2_normalize_in_place(&mut q);
             let mut d = vec![0.0, 1.0, 0.05 * i as f32, 0.0, 0.0, 0.0];
@@ -1075,7 +1193,7 @@ mod tests {
             all_iris.push(iri);
         }
         for i in 0..10 {
-            let iri = format!("https://repolex.ai/7r1pl3f0rc3/s3lk13/pan/Image/b{i}");
+            let iri = format!("https://repolex.ai/acme/maker/pan/Image/b{i}");
             let mut q = vec![0.0, 0.0, 1.0, 0.05 * i as f32];
             l2_normalize_in_place(&mut q);
             let mut d = vec![0.0, 0.0, 0.0, 1.0, 0.05 * i as f32, 0.0];
@@ -1211,7 +1329,7 @@ mod tests {
 
     #[test]
     fn optional_raw_index_standardizes_and_learns_present_bias() {
-        let ts = DateTime::parse_from_rfc3339("2026-11-27T05:00:00-08:00").unwrap();
+        let ts = now();
         let mut qwen_vecs = HashMap::new();
         let mut affect_vecs = HashMap::new();
         let mut trials = Vec::new();
@@ -1220,8 +1338,8 @@ mod tests {
         // 8 images WITH optional raw affect (high feature[0] around +1000 -> liked),
         // 8 images WITHOUT optional raw affect (neutral qwen -> disliked).
         for i in 0..8 {
-            let iri_pos = format!("https://repolex.ai/7r1pl3f0rc3/kira/pan/Image/face_{i}");
-            let iri_neg = format!("https://repolex.ai/7r1pl3f0rc3/kira/pan/Image/noface_{i}");
+            let iri_pos = format!("https://repolex.ai/acme/studio/pan/Image/face_{i}");
+            let iri_neg = format!("https://repolex.ai/acme/studio/pan/Image/noface_{i}");
             qwen_vecs.insert(iri_pos.clone(), vec![1.0, 0.0, 0.0, 0.0]);
             qwen_vecs.insert(iri_neg.clone(), vec![1.0, 0.0, 0.0, 0.0]);
             // Large unnormalized scale (1000.0 + jitter) to prove raw standardization works.
@@ -1231,9 +1349,9 @@ mod tests {
 
             if i < 6 {
                 trials.push(TrialRecord {
-                    id: format!("https://repolex.ai/7r1pl3f0rc3/goodlux/punctum/Trial/p{i}"),
-                    run_id: Some("https://repolex.ai/7r1pl3f0rc3/goodlux/punctum/Run/r1".into()),
-                    axis_id: "https://repolex.ai/7r1pl3f0rc3/goodlux/punctum/Axis/punctum".into(),
+                    id: format!("https://repolex.ai/acme/judge/punctum/Trial/p{i}"),
+                    run_id: Some("https://repolex.ai/acme/judge/punctum/Run/r1".into()),
+                    axis_id: "https://repolex.ai/acme/judge/punctum/Axis/punctum".into(),
                     stimulus_id: None,
                     trial_format: TrialFormat::Solo,
                     trial_outcome: TrialOutcome::Liked,
@@ -1242,7 +1360,7 @@ mod tests {
                     decision_milliseconds: Some(400),
                     is_afk: false,
                     created_date: ts,
-                    author: "goodlux".into(),
+                    author: "judge".into(),
                     candidates: vec![CandidateSlot {
                         slot_index: 0,
                         image_id: iri_pos,
@@ -1250,9 +1368,9 @@ mod tests {
                     }],
                 });
                 trials.push(TrialRecord {
-                    id: format!("https://repolex.ai/7r1pl3f0rc3/goodlux/punctum/Trial/n{i}"),
-                    run_id: Some("https://repolex.ai/7r1pl3f0rc3/goodlux/punctum/Run/r1".into()),
-                    axis_id: "https://repolex.ai/7r1pl3f0rc3/goodlux/punctum/Axis/punctum".into(),
+                    id: format!("https://repolex.ai/acme/judge/punctum/Trial/n{i}"),
+                    run_id: Some("https://repolex.ai/acme/judge/punctum/Run/r1".into()),
+                    axis_id: "https://repolex.ai/acme/judge/punctum/Axis/punctum".into(),
                     stimulus_id: None,
                     trial_format: TrialFormat::Solo,
                     trial_outcome: TrialOutcome::Disliked,
@@ -1261,7 +1379,7 @@ mod tests {
                     decision_milliseconds: Some(400),
                     is_afk: false,
                     created_date: ts,
-                    author: "goodlux".into(),
+                    author: "judge".into(),
                     candidates: vec![CandidateSlot {
                         slot_index: 0,
                         image_id: iri_neg,
@@ -1294,6 +1412,7 @@ mod tests {
 
         let probe = TrainedProbe::fit_multi_index(&specs, &by_idx, &trials, ts)
             .expect("probe with optional raw index fits");
+        assert_eq!(probe.scaling_version(), PROBE_SCALING_VERSION);
         let (pan_heads, bias) = probe.pan_index_heads_and_bias();
         assert_eq!(pan_heads.len(), 2);
         assert!(!pan_heads[0].optional);
@@ -1304,8 +1423,8 @@ mod tests {
 
         // Held-out image with face_7 must score clearly above held-out noface_7.
         let scores = probe.score_multi_vectors(&by_idx, &all_iris);
-        let s_face = scores["https://repolex.ai/7r1pl3f0rc3/kira/pan/Image/face_7"].global_score;
-        let s_noface = scores["https://repolex.ai/7r1pl3f0rc3/kira/pan/Image/noface_7"].global_score;
+        let s_face = scores["https://repolex.ai/acme/studio/pan/Image/face_7"].global_score;
+        let s_noface = scores["https://repolex.ai/acme/studio/pan/Image/noface_7"].global_score;
         assert!(
             s_face > s_noface + 0.08,
             "expected optional present_bias separation: face={s_face:.3} vs noface={s_noface:.3}"
@@ -1315,8 +1434,8 @@ mod tests {
         let attr = probe
             .attribute_pair(
                 "punctum",
-                "https://repolex.ai/7r1pl3f0rc3/kira/pan/Image/face_7",
-                Some("https://repolex.ai/7r1pl3f0rc3/kira/pan/Image/noface_7"),
+                "https://repolex.ai/acme/studio/pan/Image/face_7",
+                Some("https://repolex.ai/acme/studio/pan/Image/noface_7"),
                 &by_idx,
             )
             .expect("attribution succeeds");
@@ -1330,5 +1449,99 @@ mod tests {
         assert_eq!(attr.channels[0].delta_logit, Some(0.0));
         assert!(attr.channels[1].delta_logit.unwrap() > 0.25);
         assert_eq!(attr.channels[1].positive_share, 1.0);
+    }
+
+    #[test]
+    fn high_dim_raw_noise_does_not_drown_unit_norm_scene_and_cv_reports_accuracy() {
+        let ts = now();
+        let scene_dim = 256;
+        let raw_noise_dim = 1024;
+        let mut rng = StdRng::seed_from_u64(4242);
+        let mut scene_vecs = HashMap::new();
+        let mut noise_vecs = HashMap::new();
+        let mut trials = Vec::new();
+
+        for i in 0..30 {
+            let win_iri = format!("https://repolex.ai/acme/maker/pan/Image/win_{i}");
+            let lose_iri = format!("https://repolex.ai/acme/maker/pan/Image/lose_{i}");
+
+            let mut sw: Vec<f32> = (0..scene_dim).map(|j| if j < 8 { 1.0 } else { rng.gen_range(-0.15..0.15) }).collect();
+            let mut sl: Vec<f32> = (0..scene_dim).map(|j| if j < 8 { -1.0 } else { rng.gen_range(-0.15..0.15) }).collect();
+            l2_normalize_in_place(&mut sw);
+            l2_normalize_in_place(&mut sl);
+            scene_vecs.insert(win_iri.clone(), sw);
+            scene_vecs.insert(lose_iri.clone(), sl);
+
+            let nw: Vec<f32> = (0..raw_noise_dim).map(|_| rng.gen_range(-50.0..50.0)).collect();
+            let nl: Vec<f32> = (0..raw_noise_dim).map(|_| rng.gen_range(-50.0..50.0)).collect();
+            noise_vecs.insert(win_iri.clone(), nw);
+            noise_vecs.insert(lose_iri.clone(), nl);
+
+            trials.push(TrialRecord {
+                id: format!("duel-{i}"),
+                axis_id: "punctum".into(),
+                run_id: None,
+                stimulus_id: None,
+                author: "judge".into(),
+                trial_format: TrialFormat::Duel,
+                trial_outcome: TrialOutcome::Selected,
+                candidates: vec![
+                    CandidateSlot {
+                        image_id: win_iri.clone(),
+                        slot_index: 0,
+                        prior_score: None,
+                    },
+                    CandidateSlot {
+                        image_id: lose_iri,
+                        slot_index: 1,
+                        prior_score: None,
+                    },
+                ],
+                winner_id: Some(win_iri),
+                sampling_strategy: Some(SamplingStrategy::GrayZone),
+                decision_milliseconds: Some(950),
+                is_afk: false,
+                created_date: ts,
+            });
+        }
+
+        let mut by_idx = HashMap::new();
+        by_idx.insert("qwen3-vl-embedding-2b".to_string(), scene_vecs);
+        by_idx.insert("face-affect-v1".to_string(), noise_vecs);
+        let specs = vec![
+            ProbeIndexSpec {
+                index: "qwen3-vl-embedding-2b".into(),
+                dim: scene_dim,
+                l2_lambda: 0.08,
+                optional: false,
+                raw: false,
+            },
+            ProbeIndexSpec {
+                index: "face-affect-v1".into(),
+                dim: raw_noise_dim,
+                l2_lambda: 0.20,
+                optional: true,
+                raw: true,
+            },
+        ];
+
+        let probe = TrainedProbe::fit_multi_index(&specs, &by_idx, &trials, ts).expect("probe fits");
+        assert_eq!(probe.scaling_version(), PROBE_SCALING_VERSION);
+        assert_eq!(probe.cv_pairs(), 30);
+        let cv = probe.cv_accuracy().expect("5-fold CV computed");
+        assert!(
+            cv >= 0.85,
+            "expected balanced probe to generalize cleanly despite 1024-d raw noise, got cv={cv}"
+        );
+
+        let attr = probe
+            .attribute_pair(
+                "punctum",
+                "https://repolex.ai/acme/maker/pan/Image/win_29",
+                Some("https://repolex.ai/acme/maker/pan/Image/lose_29"),
+                &by_idx,
+            )
+            .expect("attribution");
+        assert_eq!(attr.dominant_channel.as_deref(), Some("scene"));
     }
 }

@@ -10,7 +10,7 @@ use crate::model::{
     binary_entropy_normalized, ImageScore, TrialFormat, TrialOutcome, TrialRecord,
 };
 use chrono::{DateTime, FixedOffset, Local};
-use oxigraph::io::{RdfFormat, RdfSerializer};
+use oxigraph::io::{RdfFormat, RdfParser, RdfSerializer};
 use oxigraph::model::{
     GraphName, Literal, NamedNode, NamedOrBlankNode, Quad, Term, Triple,
 };
@@ -73,6 +73,12 @@ pub struct AxisRescoreRecord {
     pub trials_at_last_rescore: usize,
     pub scored_images: usize,
     pub pan_stores_scored: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probe_scaling: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cv_accuracy: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cv_pairs: Option<usize>,
 }
 
 pub fn next_rescore_at_trial(count: usize) -> usize {
@@ -97,6 +103,12 @@ pub struct AxisSummary {
     pub has_model: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_full_rescore_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub probe_scaling: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cv_accuracy: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cv_pairs: Option<usize>,
 }
 
 #[derive(Clone, Debug, serde::Serialize, utoipa::ToSchema)]
@@ -114,6 +126,44 @@ pub struct AxisStatus {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pan_stores_scored: Option<usize>,
     pub next_rescore_at_trial: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub probe_scaling: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cv_accuracy: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cv_pairs: Option<usize>,
+}
+
+#[derive(Clone, Debug, serde::Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct TextNeighborScore {
+    pub image_id: String,
+    pub similarity: f64,
+    pub global_score: f64,
+    pub store_percentile: f64,
+    pub uncertainty: f64,
+}
+
+#[derive(Clone, Debug, serde::Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct TextScoreEstimate {
+    pub axis: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub probe_scaling: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cv_accuracy: Option<f64>,
+    pub requested_k: usize,
+    pub matched_neighbors: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub predicted_store_percentile: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub predicted_global_score: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub neighborhood_percentile_std: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_similarity: Option<f64>,
+    pub novelty: f64,
+    pub neighbors: Vec<TextNeighborScore>,
 }
 
 #[derive(Clone, Debug, serde::Serialize, utoipa::ToSchema)]
@@ -199,10 +249,12 @@ impl PunctumStore {
         let ng_class = NamedNode::new(format!("{PUNCTUM_NS}NamedGraph"))?;
         let p_owner = NamedNode::new(format!("{PUNCTUM_NS}owner"))?;
         let p_vis = NamedNode::new(format!("{PUNCTUM_NS}visibility"))?;
+        let p_readable_by = NamedNode::new(format!("{PUNCTUM_NS}readableBy"))?;
 
-        // Describe both named graphs in the store's unnamed graph (Subtexture Standard §12):
+        // Describe both named graphs in the store's unnamed graph (Subtexture Standard §6):
         // - `trials` defaults to `private` (raw psychological choices stay sovereign).
-        // - `landscape` defaults to `shared` (squaddies can read advisory regions/scores).
+        // - `landscape` defaults to `shared` with `readableBy <https://repolex.ai/{org}>`
+        //   so peers in the same org can read advisory regions/axes under tessera::check_read.
         for (g, default_vis) in [(&trials_graph, "private"), (&landscape_graph, "shared")] {
             let subj = NamedOrBlankNode::NamedNode(g.clone());
             store.insert(&Quad::new(
@@ -223,11 +275,32 @@ impl PunctumStore {
                 .is_none()
             {
                 store.insert(&Quad::new(
-                    subj,
+                    subj.clone(),
                     p_vis.clone(),
                     Term::Literal(Literal::new_simple_literal(default_vis)),
                     GraphName::DefaultGraph,
                 ))?;
+            }
+            if default_vis == "shared" && org != "default" {
+                if store
+                    .quads_for_pattern(
+                        Some((&subj).into()),
+                        Some((&p_readable_by).into()),
+                        None,
+                        Some(GraphName::DefaultGraph.as_ref()),
+                    )
+                    .next()
+                    .is_none()
+                {
+                    if let Ok(squad_iri) = NamedNode::new(format!("https://repolex.ai/{org}")) {
+                        store.insert(&Quad::new(
+                            subj,
+                            p_readable_by.clone(),
+                            Term::NamedNode(squad_iri),
+                            GraphName::DefaultGraph,
+                        ))?;
+                    }
+                }
             }
         }
 
@@ -303,6 +376,31 @@ impl PunctumStore {
             }
         }
 
+        // Rebuild Oxigraph `<NamedGraph/trials>` from durable `.nq` ledgers whenever
+        // `.punctum/_ignore/oxigraph/` was wiped or freshly initialized over existing `.nq` files.
+        let tg_ref = GraphName::NamedNode(trials_graph.clone());
+        let has_trial_quads = store
+            .quads_for_pattern(None, None, None, Some(tg_ref.as_ref()))
+            .next()
+            .is_some();
+        if !has_trial_quads {
+            if let Ok(entries) = fs::read_dir(&trials_dir) {
+                let mut nq_paths: Vec<PathBuf> = entries
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("nq"))
+                    .collect();
+                nq_paths.sort();
+                for nq_path in nq_paths {
+                    if let Ok(bytes) = fs::read(&nq_path) {
+                        for quad in RdfParser::from_format(RdfFormat::NQuads).for_slice(&bytes).flatten() {
+                            let _ = store.insert(&quad);
+                        }
+                    }
+                }
+            }
+        }
+
         let rescore_status_path = models_dir.join("rescore-status.json");
         let mut loaded_rescore_status: HashMap<String, AxisRescoreRecord> =
             if rescore_status_path.exists() {
@@ -334,6 +432,9 @@ impl PunctumStore {
                             trials_at_last_rescore: trials_cnt,
                             scored_images: scores_map.len(),
                             pan_stores_scored: 0,
+                            probe_scaling: None,
+                            cv_accuracy: None,
+                            cv_pairs: None,
                         },
                     );
                 }
@@ -636,6 +737,9 @@ impl PunctumStore {
                 trials_at_last_rescore: rec.map(|r| r.trials_at_last_rescore),
                 pan_stores_scored: rec.filter(|r| r.pan_stores_scored > 0).map(|r| r.pan_stores_scored),
                 next_rescore_at_trial: next_rescore_at_trial(a.trials),
+                probe_scaling: a.probe_scaling,
+                cv_accuracy: a.cv_accuracy,
+                cv_pairs: a.cv_pairs,
             });
         }
         (overall_last, axes)
@@ -653,20 +757,47 @@ impl PunctumStore {
             .read()
             .map(|m| m.iter().map(|(k, v)| (k.clone(), v.len())).collect::<HashMap<_, _>>())
             .unwrap_or_default();
-        let probes_axes: HashSet<String> = self
-            .probes
-            .read()
-            .map(|p| p.keys().map(|(a, _)| a.clone()).collect())
-            .unwrap_or_default();
+        let mut probe_meta: HashMap<String, (String, Option<f64>, usize, usize)> = HashMap::new();
+        if let Ok(p_guard) = self.probes.read() {
+            for ((ax, idx_key), probe) in p_guard.iter() {
+                let width = idx_key.len();
+                let replace = probe_meta
+                    .get(ax)
+                    .is_none_or(|(_, _, _, best_w)| width > *best_w);
+                if replace {
+                    probe_meta.insert(
+                        ax.clone(),
+                        (
+                            probe.scaling_version().to_string(),
+                            probe.cv_accuracy(),
+                            probe.cv_pairs(),
+                            width,
+                        ),
+                    );
+                }
+            }
+        }
         let rescore_snap = self
             .rescore_status
             .read()
-            .map(|m| {
-                m.iter()
-                    .map(|(k, v)| (k.clone(), v.last_full_rescore_at.clone()))
-                    .collect::<HashMap<_, _>>()
-            })
+            .map(|m| m.clone())
             .unwrap_or_default();
+
+        let metrics_for = |slug: &str| -> (Option<String>, Option<String>, Option<f64>, Option<usize>) {
+            let rec = rescore_snap.get(slug);
+            let pm = probe_meta.get(slug);
+            let last_at = rec.map(|r| r.last_full_rescore_at.clone());
+            let scaling = rec
+                .and_then(|r| r.probe_scaling.clone())
+                .or_else(|| pm.map(|(s, _, _, _)| s.clone()));
+            let cv_acc = rec
+                .and_then(|r| r.cv_accuracy)
+                .or_else(|| pm.and_then(|(_, acc, _, _)| *acc));
+            let cv_n = rec
+                .and_then(|r| r.cv_pairs)
+                .or_else(|| pm.and_then(|(_, _, pairs, _)| (*pairs > 0).then_some(*pairs)));
+            (last_at, scaling, cv_acc, cv_n)
+        };
 
         let mut out = Vec::new();
         let mut seen: HashSet<String> = HashSet::new();
@@ -678,6 +809,7 @@ impl PunctumStore {
             } else {
                 scores_snap.get(slug).copied().unwrap_or(0)
             };
+            let (last_full_rescore_at, probe_scaling, cv_accuracy, cv_pairs) = metrics_for(slug);
             out.push(AxisSummary {
                 id: format!("{}punctum/Axis/{slug}", self.base),
                 slug: slug.to_string(),
@@ -685,8 +817,11 @@ impl PunctumStore {
                 prompt: prompt.to_string(),
                 trials,
                 scored_images,
-                has_model: probes_axes.contains(slug) && trials >= 5,
-                last_full_rescore_at: rescore_snap.get(slug).cloned(),
+                has_model: probe_meta.contains_key(slug) && trials >= 5,
+                last_full_rescore_at,
+                probe_scaling,
+                cv_accuracy,
+                cv_pairs,
             });
         }
         // Include any custom user-created axes present in trials_log.
@@ -699,6 +834,7 @@ impl PunctumStore {
         for slug in extras {
             let trials = counts.get(&slug).copied().unwrap_or(0);
             let scored_images = scores_snap.get(&slug).copied().unwrap_or(0);
+            let (last_full_rescore_at, probe_scaling, cv_accuracy, cv_pairs) = metrics_for(&slug);
             out.push(AxisSummary {
                 id: format!("{}punctum/Axis/{slug}", self.base),
                 slug: slug.clone(),
@@ -706,8 +842,11 @@ impl PunctumStore {
                 prompt: format!("Which scores higher on {slug}?"),
                 trials,
                 scored_images,
-                has_model: probes_axes.contains(&slug) && trials >= 5,
-                last_full_rescore_at: rescore_snap.get(&slug).cloned(),
+                has_model: probe_meta.contains_key(&slug) && trials >= 5,
+                last_full_rescore_at,
+                probe_scaling,
+                cv_accuracy,
+                cv_pairs,
             });
         }
         out
@@ -910,6 +1049,10 @@ impl PunctumStore {
                 snapshot_json,
             )?;
         }
+        let widest_probe = fitted.iter().max_by_key(|(k, _)| k.len()).map(|(_, p)| p);
+        let probe_scaling = widest_probe.map(|p| p.scaling_version().to_string());
+        let cv_accuracy = widest_probe.and_then(|p| p.cv_accuracy());
+        let cv_pairs = widest_probe.and_then(|p| (p.cv_pairs() > 0).then_some(p.cv_pairs()));
         let finished_at = now().to_rfc3339();
         if let Ok(mut status) = self.rescore_status.write() {
             status.insert(
@@ -919,6 +1062,9 @@ impl PunctumStore {
                     trials_at_last_rescore: trials.len(),
                     scored_images: new_scores.len(),
                     pan_stores_scored,
+                    probe_scaling,
+                    cv_accuracy,
+                    cv_pairs,
                 },
             );
             if let Ok(bytes) = serde_json::to_vec_pretty(&*status) {
@@ -1198,48 +1344,38 @@ impl PunctumStore {
             _ => {}
         }
 
-        // Recompute empirical within-squaddie-store percentiles (`storePercentile`)
-        // grouped by `{org}/{store}` prefix extracted from canonical Pan IRIs.
-        let mut by_store: HashMap<String, Vec<(String, f64)>> = HashMap::new();
-        for (iri, sc) in map.iter() {
-            let bucket = extract_pan_store_key(iri).unwrap_or_else(|| "_global".into());
-            by_store.entry(bucket).or_default().push((iri.clone(), sc.global_score));
-        }
-        for (_bucket, mut items) in by_store {
-            items.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
-            let n = items.len();
-            for (rank, (iri, _)) in items.into_iter().enumerate() {
-                if let Some(entry) = map.get_mut(&iri) {
-                    entry.store_percentile = if n <= 1 {
-                        entry.global_score
-                    } else {
-                        rank as f64 / (n - 1) as f64
-                    };
+        // Only perform synchronous full-map percentile sort + JSON disk dump on small
+        // warm-start stores (`<= 2_000` scored images). On large archives (`100k..2.5M`),
+        // candidate scores update in O(1) memory and the periodic `retrain_axis_via_pan`
+        // pass persists full-archive percentiles without freezing swipe responses.
+        if map.len() <= 2_000 {
+            let mut by_store: HashMap<String, Vec<(String, f64)>> = HashMap::new();
+            for (iri, sc) in map.iter() {
+                let bucket = extract_pan_store_key(iri).unwrap_or_else(|| "_global".into());
+                by_store.entry(bucket).or_default().push((iri.clone(), sc.global_score));
+            }
+            for (_bucket, mut items) in by_store {
+                items.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+                let n = items.len();
+                for (rank, (iri, _)) in items.into_iter().enumerate() {
+                    if let Some(entry) = map.get_mut(&iri) {
+                        entry.store_percentile = if n <= 1 {
+                            entry.global_score
+                        } else {
+                            rank as f64 / (n - 1) as f64
+                        };
+                    }
                 }
             }
+            let snapshot_json = serde_json::to_vec(&*map)?;
+            fs::write(self.data_dir.join("models/scores.json"), snapshot_json)?;
         }
-
-        let snapshot_json = serde_json::to_vec(&*map)?;
-        fs::write(self.data_dir.join("models/scores.json"), snapshot_json)?;
         Ok(())
     }
 
+    /// O(1) in-memory trial count so `/punctum/health` never touches RocksDB.
     pub fn trial_count(&self) -> usize {
-        let Ok(rdf_type) = NamedNode::new("http://www.w3.org/1999/02/22-rdf-syntax-ns#type") else {
-            return 0;
-        };
-        let Ok(trial_cls) = NamedNode::new(format!("{PUNCTUM_NS}Trial")) else {
-            return 0;
-        };
-        let g = GraphName::NamedNode(self.trials_graph.clone());
-        self.store
-            .quads_for_pattern(
-                None,
-                Some((&rdf_type).into()),
-                Some(Term::NamedNode(trial_cls).as_ref()),
-                Some(g.as_ref()),
-            )
-            .count()
+        self.trials_log.read().map(|l| l.len()).unwrap_or(0)
     }
 
     /// Ensure in-memory `TrainedProbe`s exist for `axis` without running a full-pool
@@ -1621,6 +1757,135 @@ impl PunctumStore {
         }
     }
 
+    /// Score a pre-render text draft (prompt + optional caption) or primary vector on
+    /// `axis` in the archive's `storePercentile` and `globalScore` scale by querying
+    /// `pand` `/pan/search` for the `k` nearest rendered visual neighbors (bridging the
+    /// text-to-image modality gap into full 6-channel archive percentiles).
+    pub fn score_text_via_pan(
+        &self,
+        pan: &crate::vectors::PanClient,
+        axis: &str,
+        pan_store: Option<&str>,
+        text: Option<&str>,
+        vector: Option<&[f32]>,
+        k: usize,
+    ) -> anyhow::Result<TextScoreEstimate> {
+        let axis_slug = canonical_axis_slug(axis);
+        let requested_k = k.clamp(1, 64);
+        // Oversample 2x from `pand` in case some neighbors are rejected/unscored.
+        let hits = pan.search_neighbors(pan_store, text, vector, (requested_k * 2).min(100))?;
+        Ok(self.estimate_text_score_from_hits(&axis_slug, pan_store, requested_k, &hits))
+    }
+
+    pub fn estimate_text_score_from_hits(
+        &self,
+        axis: &str,
+        pan_store_hint: Option<&str>,
+        requested_k: usize,
+        hits: &[(String, f64)],
+    ) -> TextScoreEstimate {
+        let axis_slug = canonical_axis_slug(axis);
+        let summary = self.list_axes().into_iter().find(|a| a.slug == axis_slug);
+        let probe_scaling = summary.as_ref().and_then(|s| s.probe_scaling.clone());
+        let cv_accuracy = summary.as_ref().and_then(|s| s.cv_accuracy);
+
+        let score_map: HashMap<String, ImageScore> = self
+            .scores_by_axis
+            .read()
+            .ok()
+            .and_then(|m| m.get(&axis_slug).cloned())
+            .or_else(|| {
+                (axis_slug == "punctum")
+                    .then(|| self.scores.read().ok().map(|g| g.clone()))
+                    .flatten()
+            })
+            .unwrap_or_default();
+
+        let mut neighbors = Vec::new();
+        for (raw_id, sim) in hits {
+            if neighbors.len() >= requested_k {
+                break;
+            }
+            let resolved = self
+                .resolve_image_iri(raw_id, pan_store_hint)
+                .unwrap_or_else(|| raw_id.clone());
+            if let Some(sc) = score_map.get(&resolved).copied() {
+                neighbors.push(TextNeighborScore {
+                    image_id: resolved,
+                    similarity: (sim * 10000.0).round() / 10000.0,
+                    global_score: (sc.global_score * 10000.0).round() / 10000.0,
+                    store_percentile: (sc.store_percentile * 10000.0).round() / 10000.0,
+                    uncertainty: (sc.uncertainty * 10000.0).round() / 10000.0,
+                });
+            }
+        }
+
+        let max_sim = hits
+            .iter()
+            .map(|(_, s)| *s)
+            .fold(f64::NEG_INFINITY, f64::max);
+        let max_similarity = max_sim.is_finite().then(|| (max_sim * 10000.0).round() / 10000.0);
+        let novelty = if max_sim.is_finite() {
+            ((1.0 - max_sim).clamp(0.0, 1.0) * 10000.0).round() / 10000.0
+        } else {
+            1.0
+        };
+
+        if neighbors.is_empty() {
+            return TextScoreEstimate {
+                axis: axis_slug,
+                probe_scaling,
+                cv_accuracy,
+                requested_k,
+                matched_neighbors: 0,
+                predicted_store_percentile: None,
+                predicted_global_score: None,
+                neighborhood_percentile_std: None,
+                max_similarity,
+                novelty,
+                neighbors,
+            };
+        }
+
+        let top_sim = neighbors
+            .iter()
+            .map(|n| n.similarity)
+            .fold(f64::NEG_INFINITY, f64::max);
+        let mut w_sum = 0.0_f64;
+        let mut pct_sum = 0.0_f64;
+        let mut gl_sum = 0.0_f64;
+        let mut weights = Vec::with_capacity(neighbors.len());
+        for n in &neighbors {
+            let w = (12.0 * (n.similarity - top_sim)).exp();
+            weights.push(w);
+            w_sum += w;
+            pct_sum += w * n.store_percentile;
+            gl_sum += w * n.global_score;
+        }
+        let mean_pct = pct_sum / w_sum.max(1e-12);
+        let mean_gl = gl_sum / w_sum.max(1e-12);
+        let var_pct: f64 = neighbors
+            .iter()
+            .zip(weights.iter())
+            .map(|(n, &w)| w * (n.store_percentile - mean_pct).powi(2))
+            .sum::<f64>()
+            / w_sum.max(1e-12);
+
+        TextScoreEstimate {
+            axis: axis_slug,
+            probe_scaling,
+            cv_accuracy,
+            requested_k,
+            matched_neighbors: neighbors.len(),
+            predicted_store_percentile: Some((mean_pct * 10000.0).round() / 10000.0),
+            predicted_global_score: Some((mean_gl * 10000.0).round() / 10000.0),
+            neighborhood_percentile_std: Some((var_pct.sqrt() * 10000.0).round() / 10000.0),
+            max_similarity,
+            novelty,
+            neighbors,
+        }
+    }
+
     /// Build a `SparqlEvaluator` pre-wired with `SERVICE punctum:score` so SPARQL
     /// queries can join live `globalScore`, `storePercentile`, and `uncertainty`
     /// onto any `pan:Image` IRI without materializing float triples in RocksDB.
@@ -1628,6 +1893,7 @@ impl PunctumStore {
         let service_node = NamedNode::new(SCORE_SERVICE_IRI)?;
         let handler = ScoreServiceHandler {
             scores: Arc::clone(&self.scores),
+            scores_by_axis: Arc::clone(&self.scores_by_axis),
         };
         Ok(SparqlEvaluator::new().with_service_handler(service_node, handler))
     }
@@ -1644,6 +1910,7 @@ fn extract_pan_store_key(iri: &str) -> Option<String> {
 /// Custom Oxigraph `ServiceHandler` answering `SERVICE punctum:score { ... }`.
 struct ScoreServiceHandler {
     scores: Arc<RwLock<HashMap<String, ImageScore>>>,
+    scores_by_axis: Arc<RwLock<HashMap<String, HashMap<String, ImageScore>>>>,
 }
 
 impl ServiceHandler for ScoreServiceHandler {
@@ -1655,10 +1922,12 @@ impl ServiceHandler for ScoreServiceHandler {
         _base_iri: Option<&Iri<String>>,
     ) -> Result<QuerySolutionIter<'static>, Self::Error> {
         let mut triples = Vec::new();
-        collect_bgp_triples(pattern, &mut triples);
+        let mut slice_bounds: Option<(usize, Option<usize>)> = None;
+        collect_bgp_and_slice(pattern, &mut triples, &mut slice_bounds);
 
         let mut subj_var: Option<Variable> = None;
         let mut fixed_subj: Option<String> = None;
+        let mut fixed_axis: Option<String> = None;
         let mut global_var: Option<Variable> = None;
         let mut pct_var: Option<Variable> = None;
         let mut unc_var: Option<Variable> = None;
@@ -1666,6 +1935,8 @@ impl ServiceHandler for ScoreServiceHandler {
         let p_global = format!("{PUNCTUM_NS}globalScore");
         let p_pct = format!("{PUNCTUM_NS}storePercentile");
         let p_unc = format!("{PUNCTUM_NS}uncertainty");
+        let p_axis = format!("{PUNCTUM_NS}axis");
+        let p_axis_id = format!("{PUNCTUM_NS}axisId");
 
         for tp in triples {
             match &tp.subject {
@@ -1680,15 +1951,24 @@ impl ServiceHandler for ScoreServiceHandler {
                 _ => {}
             }
             if let NamedNodePattern::NamedNode(pred) = &tp.predicate {
-                if let TermPattern::Variable(obj_v) = &tp.object {
-                    let ps = pred.as_str();
-                    if ps == p_global {
-                        global_var = Some(obj_v.clone());
-                    } else if ps == p_pct {
-                        pct_var = Some(obj_v.clone());
-                    } else if ps == p_unc {
-                        unc_var = Some(obj_v.clone());
+                let ps = pred.as_str();
+                match &tp.object {
+                    TermPattern::Variable(obj_v) => {
+                        if ps == p_global {
+                            global_var = Some(obj_v.clone());
+                        } else if ps == p_pct {
+                            pct_var = Some(obj_v.clone());
+                        } else if ps == p_unc {
+                            unc_var = Some(obj_v.clone());
+                        }
                     }
+                    TermPattern::Literal(lit) if ps == p_axis || ps == p_axis_id => {
+                        fixed_axis = Some(canonical_axis_slug(lit.value()));
+                    }
+                    TermPattern::NamedNode(nn) if ps == p_axis || ps == p_axis_id => {
+                        fixed_axis = Some(canonical_axis_slug(nn.as_str()));
+                    }
+                    _ => {}
                 }
             }
         }
@@ -1704,55 +1984,96 @@ impl ServiceHandler for ScoreServiceHandler {
         }
         let variables: Arc<[Variable]> = vars.into();
 
-        let map_guard = self.scores.read().ok();
-        let mut rows: Vec<Result<QuerySolution, oxigraph::sparql::QueryEvaluationError>> = Vec::new();
-
-        if let Some(map) = map_guard {
-            let entries: Vec<(String, ImageScore)> = if let Some(iri) = fixed_subj {
-                map.get(&iri)
-                    .copied()
-                    .map(|sc| vec![(iri, sc)])
-                    .unwrap_or_default()
-            } else {
-                map.iter().map(|(k, &v)| (k.clone(), v)).collect()
-            };
-
-            for (iri, sc) in entries {
-                let Ok(node) = NamedNode::new(iri) else { continue };
-                let mut vals: Vec<Option<Term>> = Vec::with_capacity(variables.len());
-                for v in variables.iter() {
-                    if subj_var.as_ref() == Some(v) {
-                        vals.push(Some(Term::NamedNode(node.clone())));
-                    } else if global_var.as_ref() == Some(v) {
-                        vals.push(Some(Term::Literal(Literal::from(sc.global_score))));
-                    } else if pct_var.as_ref() == Some(v) {
-                        vals.push(Some(Term::Literal(Literal::from(sc.store_percentile))));
-                    } else if unc_var.as_ref() == Some(v) {
-                        vals.push(Some(Term::Literal(Literal::from(sc.uncertainty))));
-                    } else {
-                        vals.push(None);
+        let axis_slug = fixed_axis.unwrap_or_else(|| "punctum".to_string());
+        let mut entries: Vec<(String, ImageScore)> = Vec::new();
+        if axis_slug == "punctum" {
+            if let Ok(map) = self.scores.read() {
+                if let Some(ref iri) = fixed_subj {
+                    if let Some(&sc) = map.get(iri) {
+                        entries.push((iri.clone(), sc));
                     }
+                } else {
+                    entries.extend(map.iter().map(|(k, &v)| (k.clone(), v)));
                 }
-                rows.push(Ok(QuerySolution::from((Arc::clone(&variables), vals))));
             }
+        } else if let Ok(by_axis) = self.scores_by_axis.read() {
+            if let Some(map) = by_axis.get(&axis_slug) {
+                if let Some(ref iri) = fixed_subj {
+                    if let Some(&sc) = map.get(iri) {
+                        entries.push((iri.clone(), sc));
+                    }
+                } else {
+                    entries.extend(map.iter().map(|(k, &v)| (k.clone(), v)));
+                }
+            }
+        }
+
+        if let Some((start, length)) = slice_bounds {
+            // Sort descending by `store_percentile` before applying inner `LIMIT`
+            // so `SERVICE punctum:score { ... LIMIT N }` is deterministic rather than random HashMap order.
+            entries.sort_by(|a, b| {
+                b.1.store_percentile
+                    .partial_cmp(&a.1.store_percentile)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+            if start < entries.len() {
+                entries.drain(0..start);
+                if let Some(len) = length {
+                    entries.truncate(len);
+                }
+            } else {
+                entries.clear();
+            }
+        }
+
+        let mut rows: Vec<Result<QuerySolution, oxigraph::sparql::QueryEvaluationError>> =
+            Vec::with_capacity(entries.len());
+        for (iri, sc) in entries {
+            let Ok(node) = NamedNode::new(iri) else { continue };
+            let mut vals: Vec<Option<Term>> = Vec::with_capacity(variables.len());
+            for v in variables.iter() {
+                if subj_var.as_ref() == Some(v) {
+                    vals.push(Some(Term::NamedNode(node.clone())));
+                } else if global_var.as_ref() == Some(v) {
+                    vals.push(Some(Term::Literal(Literal::from(sc.global_score))));
+                } else if pct_var.as_ref() == Some(v) {
+                    vals.push(Some(Term::Literal(Literal::from(sc.store_percentile))));
+                } else if unc_var.as_ref() == Some(v) {
+                    vals.push(Some(Term::Literal(Literal::from(sc.uncertainty))));
+                } else {
+                    vals.push(None);
+                }
+            }
+            rows.push(Ok(QuerySolution::from((Arc::clone(&variables), vals))));
         }
 
         Ok(QuerySolutionIter::new(variables, rows.into_iter()))
     }
 }
 
-fn collect_bgp_triples<'a>(pattern: &'a GraphPattern, out: &mut Vec<&'a TriplePattern>) {
+fn collect_bgp_and_slice<'a>(
+    pattern: &'a GraphPattern,
+    out: &mut Vec<&'a TriplePattern>,
+    slice_bounds: &mut Option<(usize, Option<usize>)>,
+) {
     match pattern {
         GraphPattern::Bgp { patterns } => out.extend(patterns.iter()),
+        GraphPattern::Slice {
+            inner,
+            start,
+            length,
+        } => {
+            *slice_bounds = Some((*start, *length));
+            collect_bgp_and_slice(inner, out, slice_bounds);
+        }
         GraphPattern::Filter { inner, .. }
         | GraphPattern::Project { inner, .. }
         | GraphPattern::Distinct { inner }
         | GraphPattern::Reduced { inner }
-        | GraphPattern::Slice { inner, .. }
-        | GraphPattern::OrderBy { inner, .. } => collect_bgp_triples(inner, out),
+        | GraphPattern::OrderBy { inner, .. } => collect_bgp_and_slice(inner, out, slice_bounds),
         GraphPattern::Join { left, right } | GraphPattern::LeftJoin { left, right, .. } => {
-            collect_bgp_triples(left, out);
-            collect_bgp_triples(right, out);
+            collect_bgp_and_slice(left, out, slice_bounds);
+            collect_bgp_and_slice(right, out, slice_bounds);
         }
         _ => {}
     }
@@ -1765,21 +2086,21 @@ mod tests {
     use oxigraph::sparql::QueryResults;
 
     #[test]
-    fn trial_roundtrip_and_sparql_score_service() {
+    fn trial_roundtrip_nq_rebuild_readable_by_and_text_score_estimate() {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let ps = PunctumStore::open("7r1pl3f0rc3", "goodlux", tmp.path()).expect("open store");
+        let ps = PunctumStore::open("acme", "judge", tmp.path()).expect("open store");
 
-        let img_a = "https://repolex.ai/7r1pl3f0rc3/s3lk13/pan/Image/20260904-034953-aaaa1111";
-        let img_b = "https://repolex.ai/7r1pl3f0rc3/s3lk13/pan/Image/20260904-034953-bbbb2222";
-        let img_c = "https://repolex.ai/7r1pl3f0rc3/kira/pan/Image/20260904-034953-cccc3333";
-        let img_d = "https://repolex.ai/7r1pl3f0rc3/forx/pan/Image/20260904-034953-dddd4444";
+        let img_a = "https://repolex.ai/acme/maker/pan/Image/frame-aaaa1111";
+        let img_b = "https://repolex.ai/acme/maker/pan/Image/frame-bbbb2222";
+        let img_c = "https://repolex.ai/acme/studio/pan/Image/frame-cccc3333";
+        let img_d = "https://repolex.ai/acme/gallery/pan/Image/frame-dddd4444";
 
         let trial = TrialRecord {
-            id: "20261124-001500-testquad".into(),
+            id: "trial-testquad-01".into(),
             axis_id: "punctum".into(),
             run_id: Some("run-01".into()),
             stimulus_id: None,
-            author: "goodlux".into(),
+            author: "judge".into(),
             trial_format: TrialFormat::Quad,
             trial_outcome: TrialOutcome::Selected,
             candidates: vec![
@@ -1797,6 +2118,22 @@ mod tests {
 
         ps.record_trial(&trial).expect("record quad trial");
         assert_eq!(ps.trial_count(), 1);
+
+        // Verify `<NamedGraph/landscape>` declares `readableBy <https://repolex.ai/acme>`!
+        let p_rb = NamedNode::new(format!("{PUNCTUM_NS}readableBy")).unwrap();
+        let lg_subj = NamedOrBlankNode::NamedNode(ps.landscape_graph.clone());
+        let rb_quads: Vec<_> = ps
+            .store
+            .quads_for_pattern(
+                Some((&lg_subj).into()),
+                Some((&p_rb).into()),
+                None,
+                Some(GraphName::DefaultGraph.as_ref()),
+            )
+            .flatten()
+            .collect();
+        assert_eq!(rb_quads.len(), 1);
+        assert_eq!(rb_quads[0].object.to_string(), "<https://repolex.ai/acme>");
 
         // Query both the stored RDF 1.2 trial AND the live `SERVICE punctum:score` join!
         let sparql = format!(
@@ -1832,16 +2169,52 @@ mod tests {
         assert!(gl > 0.5, "winner globalScore must rise above 0.5, got {gl}");
         let Term::Literal(pct_lit) = row.get("pct").unwrap() else { panic!("literal") };
         let pct: f64 = pct_lit.value().parse().unwrap();
-        assert!((pct - 1.0).abs() < 1e-9, "winner of 2 s3lk13 images must be 1.0 percentile in s3lk13 store, got {pct}");
+        assert!((pct - 1.0).abs() < 1e-9, "winner of 2 maker images must be 1.0 percentile in maker store, got {pct}");
 
-        let wins = ps.winning_trials("punctum", Some("7r1pl3f0rc3/s3lk13"), Some(TrialFormat::Quad), Some(5000), Some("fastest"), 50);
+        let wins = ps.winning_trials("punctum", Some("acme/maker"), Some(TrialFormat::Quad), Some(5000), Some("fastest"), 50);
         assert_eq!(wins.total_matching_trials, 1);
         assert_eq!(wins.unique_winners, 1);
         assert_eq!(wins.wins[0].winner_id, img_a);
         assert_eq!(wins.wins[0].defeated.len(), 3);
         assert_eq!(
-            ps.resolve_image_iri("20260904-034953-aaaa1111", None).as_deref(),
+            ps.resolve_image_iri("frame-aaaa1111", None).as_deref(),
             Some(img_a)
         );
+
+        // Verify pre-render text neighborhood percentile estimation.
+        let est = ps.estimate_text_score_from_hits(
+            "punctum",
+            Some("acme/maker"),
+            4,
+            &[(img_a.to_string(), 0.82), (img_b.to_string(), 0.65)],
+        );
+        assert_eq!(est.matched_neighbors, 2);
+        assert!(est.predicted_store_percentile.unwrap() > 0.80);
+        assert!((est.novelty - 0.18).abs() < 1e-3);
+
+        // Copy `.punctum/_ignore/trials/` into a clean directory with NO `oxigraph/` folder:
+        // opening `PunctumStore` must rebuild all Trial quads directly from durable `.nq` files!
+        let tmp2 = tempfile::tempdir().expect("tempdir2");
+        let dst_trials = tmp2.path().join(".punctum/_ignore/trials");
+        fs::create_dir_all(&dst_trials).unwrap();
+        for entry in fs::read_dir(tmp.path().join(".punctum/_ignore/trials")).unwrap().flatten() {
+            if entry.path().extension().and_then(|s| s.to_str()) == Some("nq") {
+                fs::copy(entry.path(), dst_trials.join(entry.file_name())).unwrap();
+            }
+        }
+        let rebuilt = PunctumStore::open("acme", "judge", tmp2.path()).expect("open from .nq only");
+        let rdf_type = NamedNode::new("http://www.w3.org/1999/02/22-rdf-syntax-ns#type").unwrap();
+        let trial_cls = NamedNode::new(format!("{PUNCTUM_NS}Trial")).unwrap();
+        let tg = GraphName::NamedNode(rebuilt.trials_graph.clone());
+        let rebuilt_trials = rebuilt
+            .store
+            .quads_for_pattern(
+                None,
+                Some((&rdf_type).into()),
+                Some(Term::NamedNode(trial_cls).as_ref()),
+                Some(tg.as_ref()),
+            )
+            .count();
+        assert_eq!(rebuilt_trials, 1, "Oxigraph must recover Trial quads from durable .nq ledger");
     }
 }

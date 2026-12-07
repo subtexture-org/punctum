@@ -136,6 +136,13 @@ impl Default for Config {
 }
 
 pub fn config_path() -> PathBuf {
+    if let Ok(paths) = tessera::SubtexturePaths::from_env() {
+        let sub = paths.subtexture_app_config_file("punctum");
+        if sub.exists() || paths.is_subtexture_installed() {
+            return sub;
+        }
+        return paths.app_config_file("punctum");
+    }
     let home = std::env::var_os("HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| ".".into());

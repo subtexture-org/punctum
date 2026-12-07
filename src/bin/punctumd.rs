@@ -1,8 +1,7 @@
 //! `punctumd` — the Punctum daemon (port `7406`).
-//! Discovers stores from Syrinx `GET /squad` unioned with `~/.config/pan/config.yml`
-//! (ensuring `7r1pl3f0rc3/goodlux` is always mounted), opens each store's
-//! `.punctum/_ignore/` Oxigraph + `.nq` ledger, mmaps all Pan stores'
-//! `qwen3-vl-embedding-2b` `usearch` indexes read-only, and serves `:7406`.
+//! Discovers stores from Syrinx `GET /squad` unioned with `stores.toml` and Pan's
+//! store configuration, opens each store's `.punctum/_ignore/` Oxigraph + `.nq`
+//! ledger, connects to `pand` over HTTP, and serves `:7406`.
 
 use punctum::vectors::{discover_pan_stores_from_config, PanClient, PanStoreDir};
 use std::collections::HashSet;
@@ -52,6 +51,27 @@ async fn run() -> anyhow::Result<()> {
         }
         if seen_slugs.insert(ps.slug()) {
             all_dirs.push(ps.clone());
+        }
+    }
+    // Standalone fallback: when running outside a squad with no non-default stores,
+    // accept `default/*` stores or initialize `~/.pan` as `default/default`.
+    if all_dirs.is_empty() {
+        for ps in &pan_stores {
+            if seen_slugs.insert(ps.slug()) {
+                all_dirs.push(ps.clone());
+            }
+        }
+        if all_dirs.is_empty() {
+            if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+                let standalone_root = home.join(".pan");
+                if standalone_root.exists() {
+                    all_dirs.push(PanStoreDir {
+                        org: "default".into(),
+                        store: "default".into(),
+                        root: standalone_root,
+                    });
+                }
+            }
         }
     }
 
@@ -105,10 +125,10 @@ async fn run() -> anyhow::Result<()> {
 
     let keyring = match cfg.identity.as_str() {
         "off" => tessera::Keyring::Off,
-        "subtexture" => {
+        "subtexture" => tessera::Keyring::subtexture_default().unwrap_or_else(|_| {
             let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
             tessera::Keyring::subtexture_in_home(&home)
-        }
+        }),
         other => anyhow::bail!("identity = {other:?}: expected \"subtexture\" or \"off\""),
     };
     eprintln!("punctumd: identity {}", keyring.provider_name());
@@ -120,6 +140,8 @@ async fn run() -> anyhow::Result<()> {
         keyring,
         started: punctum::store::now(),
         pan_url: cfg.pan_url,
+        port: cfg.port,
+        telemetry: punctum::http::Telemetry2h::new(),
     });
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", cfg.port)).await?;
     eprintln!("punctumd: listening on http://127.0.0.1:{}", cfg.port);
