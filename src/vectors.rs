@@ -642,6 +642,15 @@ impl PanClient {
         index_name: &str,
         iris: &[String],
     ) -> HashMap<String, Vec<f32>> {
+        self.fetch_vectors_for_index_with_timeout(index_name, iris, Duration::from_secs(60))
+    }
+
+    pub fn fetch_vectors_for_index_with_timeout(
+        &self,
+        index_name: &str,
+        iris: &[String],
+        timeout: Duration,
+    ) -> HashMap<String, Vec<f32>> {
         let mut by_store: HashMap<(String, String), Vec<String>> = HashMap::new();
         for iri in iris {
             if let Some((org, store, id)) = parse_pan_image_iri(iri) {
@@ -660,7 +669,9 @@ impl PanClient {
                     ids: chunk,
                     format: "f16",
                 };
-                let Ok(resp) = self.send_with_service_token(|c| c.post(&url).json(&req)) else {
+                let Ok(resp) =
+                    self.send_with_service_token(|c| c.post(&url).timeout(timeout).json(&req))
+                else {
                     continue;
                 };
                 if !resp.status().is_success() {

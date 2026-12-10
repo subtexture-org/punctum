@@ -166,8 +166,19 @@ async fn run() -> anyhow::Result<()> {
             for st in &stores_bg {
                 let count = st.trials_log.read().map(|l| l.len()).unwrap_or(0);
                 if count >= 3 {
-                    if let Err(e) = st.retrain_via_pan(&pan_bg) {
-                        eprintln!("punctumd: startup retrain for {} failed: {e:#}", st.store_slug());
+                    let cached_scores = st.scores.read().map(|m| m.len()).unwrap_or(0);
+                    if cached_scores == 0 {
+                        if let Err(e) = st.retrain_via_pan(&pan_bg) {
+                            eprintln!(
+                                "punctumd: startup retrain for {} failed: {e:#}",
+                                st.store_slug()
+                            );
+                        }
+                    } else if let Err(e) = st.ensure_probes_for_axis(&pan_bg, "punctum") {
+                        eprintln!(
+                            "punctumd: startup probe fit for {} failed: {e:#}",
+                            st.store_slug()
+                        );
                     }
                 }
             }

@@ -1035,29 +1035,32 @@ pub fn sample_queue_from_shortlist(
         let mut chosen_idxs: Vec<usize> = Vec::with_capacity(k);
         let mut chosen_vecs: Vec<Vec<f32>> = Vec::with_capacity(k);
 
-        let mut best_anchor: Option<(usize, Vec<f32>, f64)> = None;
+        let mut best_anchor: Option<(usize, Option<Vec<f32>>, f64)> = None;
         for &(idx, base_score) in primary_candidates.iter().take(64) {
             if used.contains(&idx) {
                 continue;
             }
-            let Some(v) = shortlist.vectors.get(&items[idx].image_iri) else {
-                continue;
-            };
-            let max_sim = anchors
-                .iter()
-                .map(|a| dot(v, a) as f64)
-                .fold(0.0_f64, f64::max);
-            let mmr = base_score - MMR_GAMMA * max_sim;
-            if best_anchor.as_ref().is_none_or(|b| mmr > b.2) {
-                best_anchor = Some((idx, v.clone(), mmr));
+            if let Some(v) = shortlist.vectors.get(&items[idx].image_iri) {
+                let max_sim = anchors
+                    .iter()
+                    .map(|a| dot(v, a) as f64)
+                    .fold(0.0_f64, f64::max);
+                let mmr = base_score - MMR_GAMMA * max_sim;
+                if best_anchor.as_ref().is_none_or(|b| mmr > b.2) {
+                    best_anchor = Some((idx, Some(v.clone()), mmr));
+                }
+            } else if best_anchor.as_ref().is_none_or(|b| base_score > b.2) {
+                best_anchor = Some((idx, None, base_score));
             }
         }
 
-        if let Some((idx, v, _)) = best_anchor {
+        if let Some((idx, v_opt, _)) = best_anchor {
             used.insert(idx);
             chosen_idxs.push(idx);
-            chosen_vecs.push(v.clone());
-            anchors.push(v);
+            if let Some(v) = v_opt {
+                chosen_vecs.push(v.clone());
+                anchors.push(v);
+            }
         }
 
         let candidate_iter = primary_candidates
@@ -1072,18 +1075,17 @@ pub fn sample_queue_from_shortlist(
             if used.contains(&idx) || chosen_idxs.contains(&idx) {
                 continue;
             }
-            let Some(v) = shortlist.vectors.get(&items[idx].image_iri) else {
-                continue;
-            };
-            let too_close = chosen_vecs
-                .iter()
-                .any(|cv| (1.0 - dot(cv, v)) < MIN_COSINE_DISTANCE);
-            if too_close {
-                continue;
+            if let Some(v) = shortlist.vectors.get(&items[idx].image_iri) {
+                let too_close = chosen_vecs
+                    .iter()
+                    .any(|cv| (1.0 - dot(cv, v)) < MIN_COSINE_DISTANCE);
+                if too_close {
+                    continue;
+                }
+                chosen_vecs.push(v.clone());
             }
             used.insert(idx);
             chosen_idxs.push(idx);
-            chosen_vecs.push(v.clone());
         }
 
         if chosen_idxs.len() < k {

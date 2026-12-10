@@ -1317,6 +1317,47 @@ impl PunctumStore {
         }
 
         let mut judged = self.judged_iris_for_axis(&axis_slug);
+        let mut extra_bare_all_stores: Vec<String> = Vec::new();
+        for raw in extra_exclude_ids {
+            let trimmed = raw.trim().trim_start_matches('<').trim_end_matches('>');
+            if trimmed.is_empty() {
+                continue;
+            }
+            if crate::vectors::parse_pan_image_iri(trimmed).is_some() {
+                judged.insert(trimmed.to_string());
+            } else {
+                extra_bare_all_stores.push(trimmed.to_string());
+            }
+        }
+
+        // Fast path (<50 ms, zero full-corpus Pan rescore): when `set_id` is None and
+        // we already hold in-memory `scores_by_axis` for `axis_slug` (loaded from disk on
+        // boot and refreshed asynchronously by background rescores), slice `top`,
+        // `gray_zone`, and `random` directly from cached `ImageScore`s!
+        if set_id.is_none() {
+            if let Some(cached_shortlist) = self.build_shortlist_from_cached_scores(
+                &axis_slug,
+                pan_store_filter,
+                &judged,
+                &extra_bare_all_stores,
+            ) {
+                let mut shortlist = cached_shortlist.0;
+                let shortlist_iris = cached_shortlist.1;
+                shortlist.vectors = pan.fetch_vectors_for_index_with_timeout(
+                    pan.primary_index(),
+                    &shortlist_iris,
+                    std::time::Duration::from_millis(1500),
+                );
+                return crate::probe::sample_queue_from_shortlist(
+                    &shortlist,
+                    &judged,
+                    format,
+                    limit,
+                    true,
+                );
+            }
+        }
+
         let probes_snap = self.ensure_probes_for_axis(pan, &axis_slug).unwrap_or_default();
         let has_model = !probes_snap.is_empty() && judged.len() >= 5;
         let primary_key = vec![pan.primary_index().to_string()];
@@ -1328,22 +1369,6 @@ impl PunctumStore {
                     .entry(format!("{org}/{st}"))
                     .or_default()
                     .push(bare_id);
-            }
-        }
-        let mut extra_bare_all_stores: Vec<String> = Vec::new();
-        for raw in extra_exclude_ids {
-            let trimmed = raw.trim().trim_start_matches('<').trim_end_matches('>');
-            if trimmed.is_empty() {
-                continue;
-            }
-            if let Some((org, st, bare_id)) = crate::vectors::parse_pan_image_iri(trimmed) {
-                judged.insert(trimmed.to_string());
-                judged_by_store
-                    .entry(format!("{org}/{st}"))
-                    .or_default()
-                    .push(bare_id);
-            } else {
-                extra_bare_all_stores.push(trimmed.to_string());
             }
         }
 
@@ -1457,8 +1482,103 @@ impl PunctumStore {
         if shortlist_iris.is_empty() {
             return Vec::new();
         }
-        shortlist.vectors = pan.fetch_vectors_for_index(pan.primary_index(), &shortlist_iris);
+        shortlist.vectors = pan.fetch_vectors_for_index_with_timeout(
+            pan.primary_index(),
+            &shortlist_iris,
+            std::time::Duration::from_millis(1500),
+        );
         crate::probe::sample_queue_from_shortlist(&shortlist, &judged, format, limit, has_model)
+    }
+
+    fn build_shortlist_from_cached_scores(
+        &self,
+        axis_slug: &str,
+        pan_store_filter: Option<&str>,
+        judged: &HashSet<String>,
+        extra_bare_all_stores: &[String],
+    ) -> Option<(crate::probe::Shortlist, Vec<String>)> {
+        use rand::seq::SliceRandom;
+        let by_axis = self.scores_by_axis.read().ok()?;
+        let map = by_axis.get(axis_slug)?;
+        if map.is_empty() {
+            return None;
+        }
+        let extra_bare: HashSet<&str> = extra_bare_all_stores.iter().map(String::as_str).collect();
+        let store_prefix = pan_store_filter.map(|slug| format!("https://repolex.ai/{slug}/pan/Image/"));
+
+        let mut eligible: Vec<crate::probe::ShortlistCandidate> = Vec::new();
+        for (iri, sc) in map {
+            if let Some(ref pfx) = store_prefix {
+                if !iri.starts_with(pfx) {
+                    continue;
+                }
+            }
+            if judged.contains(iri) {
+                continue;
+            }
+            if !extra_bare.is_empty() {
+                if let Some(bare) = iri.rsplit('/').next() {
+                    if extra_bare.contains(bare) {
+                        continue;
+                    }
+                }
+            }
+            eligible.push(crate::probe::ShortlistCandidate {
+                image_iri: iri.clone(),
+                mean: sc.global_score,
+                std: 0.0,
+                percentile: sc.store_percentile,
+                uncertainty: sc.uncertainty,
+            });
+        }
+        if eligible.is_empty() {
+            return None;
+        }
+
+        // Slice top (64), gray-zone (128 highest uncertainty / closest to 0.5), and random (64).
+        let mut by_score = eligible;
+        by_score.sort_by(|a, b| b.mean.partial_cmp(&a.mean).unwrap_or(std::cmp::Ordering::Equal));
+
+        let mut picked_set: HashSet<String> = HashSet::new();
+        let mut shortlist = crate::probe::Shortlist::default();
+        let mut shortlist_iris: Vec<String> = Vec::new();
+
+        for cand in by_score.iter().take(64) {
+            if picked_set.insert(cand.image_iri.clone()) {
+                shortlist_iris.push(cand.image_iri.clone());
+                shortlist.top.push(cand.clone());
+            }
+        }
+
+        let mut by_unc = by_score;
+        by_unc.sort_by(|a, b| {
+            b.uncertainty
+                .partial_cmp(&a.uncertainty)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        for cand in by_unc.iter() {
+            if shortlist.gray_zone.len() >= 128 {
+                break;
+            }
+            if picked_set.insert(cand.image_iri.clone()) {
+                shortlist_iris.push(cand.image_iri.clone());
+                shortlist.gray_zone.push(cand.clone());
+            }
+        }
+
+        let mut rng = rand::thread_rng();
+        by_unc.shuffle(&mut rng);
+        for cand in by_unc.into_iter() {
+            if shortlist.random.len() >= 64 {
+                break;
+            }
+            if picked_set.insert(cand.image_iri.clone()) {
+                shortlist_iris.push(cand.image_iri.clone());
+                shortlist.random.push(cand);
+            }
+        }
+
+        Some((shortlist, shortlist_iris))
     }
 
     fn apply_online_score_step(
