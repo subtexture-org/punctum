@@ -3,10 +3,55 @@
 //! store configuration, opens each store's `.punctum/_ignore/` Oxigraph + `.nq`
 //! ledger, connects to `pand` over HTTP, and serves `:7406`.
 
+use punctum::config::CliOverrides;
+use punctum::service_token::ServiceToken;
 use punctum::vectors::{discover_pan_stores_from_config, PanClient, PanStoreDir};
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
+
+fn parse_cli_args() -> anyhow::Result<CliOverrides> {
+    let mut cli = CliOverrides::default();
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--port" => {
+                let raw = args
+                    .next()
+                    .ok_or_else(|| anyhow::anyhow!("--port requires a port number"))?;
+                cli.port = Some(raw.parse()?);
+            }
+            "--pan-url" => {
+                cli.pan_url = Some(
+                    args.next()
+                        .ok_or_else(|| anyhow::anyhow!("--pan-url requires a URL"))?,
+                );
+            }
+            "--iris-url" => {
+                cli.iris_url = Some(
+                    args.next()
+                        .ok_or_else(|| anyhow::anyhow!("--iris-url requires a URL"))?,
+                );
+            }
+            "--syrinx-url" => {
+                cli.syrinx_url = Some(
+                    args.next()
+                        .ok_or_else(|| anyhow::anyhow!("--syrinx-url requires a URL"))?,
+                );
+            }
+            "--config" => {
+                cli.config_file = Some(PathBuf::from(
+                    args.next()
+                        .ok_or_else(|| anyhow::anyhow!("--config requires a file path"))?,
+                ));
+            }
+            other => anyhow::bail!(
+                "unknown argument {other:?}; usage: punctumd [--config <path>] [--port <u16>] [--pan-url <url>] [--iris-url <url>] [--syrinx-url <url>]"
+            ),
+        }
+    }
+    Ok(cli)
+}
 
 #[tokio::main]
 async fn main() {
@@ -17,7 +62,9 @@ async fn main() {
 }
 
 async fn run() -> anyhow::Result<()> {
-    let cfg = punctum::config::load()?;
+    let cli = parse_cli_args()?;
+    let cfg = punctum::config::load_with_cli(&cli)?;
+    let service_token = Arc::new(ServiceToken::punctumd());
     let index = punctum::query_index().map_err(anyhow::Error::msg)?;
     let (properties, classes) = index.len();
     eprintln!(
@@ -29,7 +76,7 @@ async fn run() -> anyhow::Result<()> {
     let mut seen_slugs: HashSet<String> = HashSet::new();
     let mut all_dirs: Vec<PanStoreDir> = Vec::new();
 
-    if let Ok(squad) = squad_entries(&cfg.syrinx_url).await {
+    if let Ok(squad) = squad_entries(&cfg.syrinx_url, &service_token).await {
         for (org, name, folder) in squad {
             let slug = format!("{org}/{name}");
             if seen_slugs.insert(slug) {
@@ -92,7 +139,11 @@ async fn run() -> anyhow::Result<()> {
 
     // Zero local vector matrix: all vectors live in `pand` and are accessed on demand
     // via `POST /pan/{org}/{store}/vectors` and `POST /pan/{org}/{store}/score`.
-    let pan = Arc::new(PanClient::new(&cfg.pan_url, cfg.embeddings.clone()));
+    let pan = Arc::new(
+        PanClient::new(&cfg.pan_url, cfg.embeddings.clone())
+            .with_iris_url(&cfg.iris_url)
+            .with_service_token(Arc::clone(&service_token)),
+    );
     {
         let pan_bg = Arc::clone(&pan);
         let stores_bg = stores.clone();
@@ -131,13 +182,19 @@ async fn run() -> anyhow::Result<()> {
         }),
         other => anyhow::bail!("identity = {other:?}: expected \"subtexture\" or \"off\""),
     };
-    eprintln!("punctumd: identity {}", keyring.provider_name());
+    let auth_mode = punctum::http::AuthModeCache::from_env();
+    eprintln!(
+        "punctumd: identity {}, auth_mode {}",
+        keyring.provider_name(),
+        auth_mode.current().as_str()
+    );
 
     let app = Arc::new(punctum::http::App {
         stores,
         pan,
         index,
         keyring,
+        auth_mode,
         started: punctum::store::now(),
         pan_url: cfg.pan_url,
         port: cfg.port,
@@ -159,16 +216,31 @@ async fn run() -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn squad_entries(syrinx: &str) -> anyhow::Result<Vec<(String, String, PathBuf)>> {
+async fn squad_entries(
+    syrinx: &str,
+    service_token: &Arc<ServiceToken>,
+) -> anyhow::Result<Vec<(String, String, PathBuf)>> {
     let url = format!("{}/squad", syrinx.trim_end_matches('/'));
+    let st = Arc::clone(service_token);
     let v: serde_json::Value = tokio::task::spawn_blocking(move || -> anyhow::Result<serde_json::Value> {
-        let resp = reqwest::blocking::Client::new()
-            .get(&url)
-            .timeout(std::time::Duration::from_secs(5))
-            .send()?
-            .error_for_status()?
-            .json()?;
-        Ok(resp)
+        let client = reqwest::blocking::Client::new();
+        let token = st.get();
+        let mut req = client.get(&url).timeout(std::time::Duration::from_secs(5));
+        if let Some(ref tok) = token {
+            req = req.bearer_auth(tok);
+        }
+        let mut resp = req.send()?;
+        if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
+            if let Some(fresh) = st.refresh_on_401(token.as_deref()) {
+                resp = client
+                    .get(&url)
+                    .timeout(std::time::Duration::from_secs(5))
+                    .bearer_auth(&fresh)
+                    .send()?;
+            }
+        }
+        let body = resp.error_for_status()?.json()?;
+        Ok(body)
     })
     .await??;
     let list = v

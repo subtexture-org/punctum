@@ -206,11 +206,91 @@ pub struct WinsResponse {
     pub wins: Vec<WinRow>,
 }
 
+#[derive(Clone, Debug, Default)]
+struct RepoAccessMeta {
+    genesis: Option<String>,
+    visibility: Option<tessera::Visibility>,
+    readable_by: Vec<String>,
+}
+
+fn collect_yaml_strings(val: Option<&serde_yaml::Value>, out: &mut Vec<String>) {
+    let Some(v) = val else { return };
+    match v {
+        serde_yaml::Value::String(s) => {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() && !out.iter().any(|x| x == trimmed) {
+                out.push(trimmed.to_string());
+            }
+        }
+        serde_yaml::Value::Sequence(seq) => {
+            for item in seq {
+                if let Some(s) = item.as_str() {
+                    let trimmed = s.trim();
+                    if !trimmed.is_empty() && !out.iter().any(|x| x == trimmed) {
+                        out.push(trimmed.to_string());
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn read_repo_access_meta(root: &Path) -> RepoAccessMeta {
+    let path = root.join(".lex/repo.yml");
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return RepoAccessMeta::default();
+    };
+    let Ok(yml) = serde_yaml::from_str::<serde_yaml::Value>(&raw) else {
+        return RepoAccessMeta {
+            genesis: None,
+            visibility: Some(tessera::Visibility::Private),
+            readable_by: Vec::new(),
+        };
+    };
+    let genesis = yml
+        .get("genesis_sha")
+        .or_else(|| yml.get("genesis"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+
+    let mut readable_by = Vec::new();
+    collect_yaml_strings(yml.get("readable_by"), &mut readable_by);
+    collect_yaml_strings(yml.get("readableBy"), &mut readable_by);
+
+    let raw_vis = if let Some(v) = yml.get("visibility") {
+        v.as_str().map(str::trim)
+    } else if let Some(acc) = yml.get("access") {
+        if let Some(s) = acc.as_str() {
+            Some(s.trim())
+        } else {
+            collect_yaml_strings(acc.get("readable_by"), &mut readable_by);
+            collect_yaml_strings(acc.get("readableBy"), &mut readable_by);
+            acc.get("visibility").and_then(|v| v.as_str()).map(str::trim)
+        }
+    } else {
+        None
+    };
+
+    let visibility = raw_vis.map(|s| {
+        tessera::Visibility::parse(Some(s)).unwrap_or(tessera::Visibility::Private)
+    });
+
+    RepoAccessMeta {
+        genesis,
+        visibility,
+        readable_by,
+    }
+}
+
 pub struct PunctumStore {
     pub org: String,
     pub name: String,
     pub base: String,
     pub root: PathBuf,
+    pub genesis: Option<String>,
     pub data_dir: PathBuf,
     pub store: Store,
     pub trials_graph: NamedNode,
@@ -251,11 +331,17 @@ impl PunctumStore {
         let p_vis = NamedNode::new(format!("{PUNCTUM_NS}visibility"))?;
         let p_readable_by = NamedNode::new(format!("{PUNCTUM_NS}readableBy"))?;
 
+        let repo_meta = read_repo_access_meta(root);
+        let trials_default_vis = repo_meta
+            .visibility
+            .unwrap_or(tessera::Visibility::Private)
+            .as_str();
+
         // Describe both named graphs in the store's unnamed graph (Subtexture Standard §6):
-        // - `trials` defaults to `private` (raw psychological choices stay sovereign).
+        // - `trials` defaults to `.lex/repo.yml` `visibility`/`access` when present, else `private`.
         // - `landscape` defaults to `shared` with `readableBy <https://repolex.ai/{org}>`
         //   so peers in the same org can read advisory regions/axes under tessera::check_read.
-        for (g, default_vis) in [(&trials_graph, "private"), (&landscape_graph, "shared")] {
+        for (g, default_vis) in [(&trials_graph, trials_default_vis), (&landscape_graph, "shared")] {
             let subj = NamedOrBlankNode::NamedNode(g.clone());
             store.insert(&Quad::new(
                 subj.clone(),
@@ -446,6 +532,7 @@ impl PunctumStore {
             name,
             base,
             root: root.to_path_buf(),
+            genesis: repo_meta.genesis,
             data_dir,
             store,
             trials_graph,
@@ -460,6 +547,67 @@ impl PunctumStore {
 
     pub fn store_slug(&self) -> String {
         format!("{}/{}", self.org, self.name)
+    }
+
+    /// Canonical [`tessera::StoreIdentity`] for ownership and write gates.
+    pub fn store_identity(&self) -> tessera::StoreIdentity<'_> {
+        tessera::StoreIdentity::new(&self.org, &self.name).with_genesis(self.genesis.as_deref())
+    }
+
+    /// Owning Soul IRI (`https://repolex.ai/{org}/{name}/soul/Soul/{name}`), or
+    /// `None` for an ownerless standalone `default/default` store.
+    pub fn owner_soul_iri(&self) -> Option<String> {
+        if self.org == "default"
+            && self.genesis.is_none()
+            && !self.root.join(".lex/repo.yml").exists()
+        {
+            return None;
+        }
+        Some(format!("{}soul/Soul/{}", self.base, self.name))
+    }
+
+    /// Non-data ACL descriptors (`graphs[]`) for `GET /punctum/stores` and
+    /// `tessera::check_store_read`, reading `<repo>/.lex/repo.yml` `visibility` /
+    /// `access` when present and defaulting to [`tessera::Visibility::Private`].
+    pub fn graphs(&self) -> Vec<tessera::GraphDescriptor> {
+        let meta = read_repo_access_meta(&self.root);
+        let visibility = meta.visibility.unwrap_or(tessera::Visibility::Private);
+        let mut readable_by = meta.readable_by;
+
+        if visibility == tessera::Visibility::Shared {
+            if let Ok(p_rb) = NamedNode::new(format!("{PUNCTUM_NS}readableBy")) {
+                let subj = NamedOrBlankNode::NamedNode(self.trials_graph.clone());
+                for quad in self
+                    .store
+                    .quads_for_pattern(
+                        Some((&subj).into()),
+                        Some((&p_rb).into()),
+                        None,
+                        Some(GraphName::DefaultGraph.as_ref()),
+                    )
+                    .flatten()
+                {
+                    let candidate = match quad.object {
+                        Term::NamedNode(nn) => Some(nn.into_string()),
+                        Term::Literal(lit) => Some(lit.value().trim().to_string()),
+                        _ => None,
+                    };
+                    if let Some(iri) = candidate.filter(|s| !s.is_empty()) {
+                        if !readable_by.iter().any(|x| x == &iri) {
+                            readable_by.push(iri);
+                        }
+                    }
+                }
+            }
+        }
+
+        vec![tessera::GraphDescriptor {
+            graph: self.trials_graph.as_str().to_string(),
+            kind: Some("trials".to_string()),
+            owner: self.owner_soul_iri(),
+            visibility,
+            readable_by,
+        }]
     }
 
     pub fn resolve_iri(&self, raw: &str, default_class: &str) -> anyhow::Result<NamedNode> {
