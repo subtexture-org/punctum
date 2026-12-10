@@ -20,7 +20,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::{DateTime, FixedOffset};
-use oxigraph::model::GraphName;
+use oxigraph::model::{GraphName, NamedNode, NamedOrBlankNode};
 use oxigraph::sparql::results::{QueryResultsFormat, QueryResultsSerializer};
 use oxigraph::sparql::QueryResults;
 use serde::{Deserialize, Serialize};
@@ -418,6 +418,16 @@ async fn enforce_store_access(
     let caller = req.extensions().get::<Seen>().and_then(|s| s.0.as_ref());
 
     if let Some(ps) = app.stores.iter().find(|s| s.org == org && s.name == store) {
+        let all_graphs = ps.graphs();
+        let trials_only: Vec<tessera::GraphDescriptor> = all_graphs
+            .iter()
+            .filter(|g| g.kind.as_deref() == Some("trials"))
+            .cloned()
+            .collect();
+        let route_graphs: &[tessera::GraphDescriptor] = match tail {
+            "wins" | "queue" => &trials_only,
+            _ => &all_graphs,
+        };
         let check = if is_write {
             tessera::check_store_write(
                 mode,
@@ -431,7 +441,7 @@ async fn enforce_store_access(
                 mode,
                 caller,
                 &ps.store_identity(),
-                &ps.graphs(),
+                route_graphs,
                 READ_SCOPE,
                 owner.as_ref(),
             )
@@ -831,11 +841,20 @@ async fn list_stores(
         .iter()
         .map(|s| {
             let graphs = s.graphs();
+            let trials_only: Vec<tessera::GraphDescriptor> = graphs
+                .iter()
+                .filter(|g| g.kind.as_deref() == Some("trials"))
+                .cloned()
+                .collect();
             let readable = tessera::check_store_read(
                 mode,
                 seen.0.as_ref(),
                 &s.store_identity(),
-                &graphs,
+                if trials_only.is_empty() {
+                    &graphs
+                } else {
+                    &trials_only
+                },
                 READ_SCOPE,
                 owner.as_ref(),
             )
@@ -1482,11 +1501,12 @@ async fn advise(
 )]
 async fn sparql_get(
     State(app): State<Shared>,
+    axum::Extension(seen): axum::Extension<Seen>,
     Path(id): Path<(String, String)>,
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
     match q.get("query") {
-        Some(text) => sparql(app, id, text.clone()).await,
+        Some(text) => sparql(app, seen, id, text.clone()).await,
         None => error(StatusCode::BAD_REQUEST, "missing ?query="),
     }
 }
@@ -1505,6 +1525,7 @@ async fn sparql_get(
 )]
 async fn sparql_post(
     State(app): State<Shared>,
+    axum::Extension(seen): axum::Extension<Seen>,
     Path(id): Path<(String, String)>,
     headers: axum::http::HeaderMap,
     body: String,
@@ -1524,7 +1545,7 @@ async fn sparql_post(
     } else {
         body
     };
-    sparql(app, id, text).await
+    sparql(app, seen, id, text).await
 }
 
 const PROLOGUE: &str = "PREFIX punctum: <https://repolex.ai/ontology/punctum/>\n\
@@ -1534,11 +1555,35 @@ PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>\n\
 PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>\n\
 PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>\n";
 
-async fn sparql(app: Shared, id: (String, String), text: String) -> Response {
+async fn sparql(app: Shared, seen: Seen, id: (String, String), text: String) -> Response {
     let ps = match find_store(&app, &id) {
         Ok(s) => s,
         Err(r) => return r,
     };
+    let mode = app.current_auth_mode();
+    let owner = app.machine_owner();
+    let all_graphs = ps.graphs();
+    let allowed = match tessera::permitted_graphs(
+        mode,
+        seen.0.as_ref(),
+        &ps.store_identity(),
+        &all_graphs,
+        READ_SCOPE,
+        owner.as_ref(),
+    ) {
+        Ok(list) => list,
+        Err(denial) => return denial_response(denial),
+    };
+    let mut allowed_nodes: Vec<NamedNode> = Vec::with_capacity(allowed.len());
+    for g in &allowed {
+        if let Ok(nn) = NamedNode::new(&g.graph) {
+            allowed_nodes.push(nn);
+        }
+    }
+    let full_store_access = !mode.is_enforced()
+        || seen.0.as_ref().is_some_and(|c| {
+            owner.as_ref().is_some_and(|mo| mo.matches(c)) || ps.store_identity().matches_caller(c)
+        });
     let result = tokio::task::spawn_blocking(move || -> Result<(Vec<u8>, &'static str), String> {
         let parser = spargebra::SparqlParser::new()
             .with_base_iri(&ps.base)
@@ -1557,11 +1602,20 @@ async fn sparql(app: Shared, id: (String, String), text: String) -> Response {
         .map_err(|e| format!("SPARQL error: refused, cannot prepare this query: {e}"))?;
         let evaluator = ps.sparql_evaluator().map_err(|e| e.to_string())?;
         let mut prepared = evaluator.for_query(query);
-        prepared.dataset_mut().set_default_graph(vec![
-            GraphName::DefaultGraph,
-            GraphName::NamedNode(ps.trials_graph.clone()),
-            GraphName::NamedNode(ps.landscape_graph.clone()),
-        ]);
+        let mut default_graphs = vec![GraphName::DefaultGraph];
+        for nn in &allowed_nodes {
+            default_graphs.push(GraphName::NamedNode(nn.clone()));
+        }
+        prepared.dataset_mut().set_default_graph(default_graphs);
+        if !full_store_access {
+            prepared.dataset_mut().set_available_named_graphs(
+                allowed_nodes
+                    .iter()
+                    .cloned()
+                    .map(NamedOrBlankNode::NamedNode)
+                    .collect::<Vec<_>>(),
+            );
+        }
         let results = prepared
             .on_store(&ps.store)
             .execute()

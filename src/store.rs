@@ -601,13 +601,28 @@ impl PunctumStore {
             }
         }
 
-        vec![tessera::GraphDescriptor {
-            graph: self.trials_graph.as_str().to_string(),
-            kind: Some("trials".to_string()),
-            owner: self.owner_soul_iri(),
-            visibility,
-            readable_by,
-        }]
+        let owner = self.owner_soul_iri();
+        let mut landscape_rb = Vec::new();
+        if self.org != "default" {
+            landscape_rb.push(format!("https://repolex.ai/{}", self.org));
+        }
+
+        vec![
+            tessera::GraphDescriptor {
+                graph: self.trials_graph.as_str().to_string(),
+                kind: Some("trials".to_string()),
+                owner: owner.clone(),
+                visibility,
+                readable_by,
+            },
+            tessera::GraphDescriptor {
+                graph: self.landscape_graph.as_str().to_string(),
+                kind: Some("landscape".to_string()),
+                owner,
+                visibility: tessera::Visibility::Shared,
+                readable_by: landscape_rb,
+            },
+        ]
     }
 
     pub fn resolve_iri(&self, raw: &str, default_class: &str) -> anyhow::Result<NamedNode> {

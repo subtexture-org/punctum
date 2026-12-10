@@ -432,7 +432,9 @@ async fn permissive_vs_enforced_auth_gates_and_stores_redaction() {
         .unwrap();
     assert_eq!(r.status(), StatusCode::FORBIDDEN);
 
-    // Squadmate bob gets 403 on private alpha/alice; alice gets 200 reading shared alpha/bob and 403 writing alpha/bob.
+    // Squadmate bob gets 403 on private alpha/alice trials (/wins), 200 on squad-shared landscape (/axes),
+    // and 0 leaked trials via /sparql (thanks to tessera::permitted_graphs scoping default + named graphs);
+    // alice gets 200 reading shared alpha/bob and 403 writing alpha/bob.
     let bob_tok = bob.plain_token();
     let alice_tok = alice.plain_token();
     assert_eq!(
@@ -443,6 +445,32 @@ async fn permissive_vs_enforced_auth_gates_and_stores_redaction() {
             .unwrap()
             .status(),
         StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        http.get(format!("{base_url}/punctum/alpha/alice/axes"))
+            .bearer_auth(&bob_tok)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    let bob_sparql_on_alice: Value = http
+        .get(format!(
+            "{base_url}/punctum/alpha/alice/sparql?query=SELECT%20(COUNT(%3Ft)%20AS%20%3Fn)%20WHERE%20%7B%20%3Ft%20a%20punctum%3ATrial%20%7D"
+        ))
+        .bearer_auth(&bob_tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        bob_sparql_on_alice["results"]["bindings"][0]["n"]["value"]
+            .as_str()
+            .unwrap(),
+        "0"
     );
     assert_eq!(
         http.get(format!("{base_url}/punctum/alpha/bob/axes"))
@@ -571,8 +599,8 @@ async fn permissive_vs_enforced_auth_gates_and_stores_redaction() {
         .unwrap();
     assert!(stores_anon[0].get("folder").is_none());
     assert!(stores_anon[1].get("folder").is_none());
-    assert_eq!(stores_anon[0]["graphs"].as_array().unwrap().len(), 1);
-    assert_eq!(stores_anon[1]["graphs"].as_array().unwrap().len(), 1);
+    assert_eq!(stores_anon[0]["graphs"].as_array().unwrap().len(), 2);
+    assert_eq!(stores_anon[1]["graphs"].as_array().unwrap().len(), 2);
 
     // - Bob (alpha squadmate): folder omitted on private alpha/alice, present on own alpha/bob.
     let stores_bob: Vec<Value> = http
