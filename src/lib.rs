@@ -9,6 +9,7 @@ pub mod config;
 pub mod http;
 pub mod model;
 pub mod probe;
+pub mod service_token;
 pub mod store;
 pub mod vectors;
 

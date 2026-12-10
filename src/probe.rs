@@ -1212,7 +1212,7 @@ mod tests {
                 axis_id: "punctum".into(),
                 run_id: None,
                 stimulus_id: None,
-                author: "goodlux".into(),
+                author: "alice".into(),
                 trial_format: TrialFormat::Solo,
                 trial_outcome: TrialOutcome::Liked,
                 candidates: vec![CandidateSlot {
@@ -1231,7 +1231,7 @@ mod tests {
                 axis_id: "punctum".into(),
                 run_id: None,
                 stimulus_id: None,
-                author: "goodlux".into(),
+                author: "alice".into(),
                 trial_format: TrialFormat::Solo,
                 trial_outcome: TrialOutcome::Disliked,
                 candidates: vec![CandidateSlot {

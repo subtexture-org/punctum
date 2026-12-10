@@ -20,7 +20,8 @@ punctum/
     ├── lib.rs               # Compiled-in ontology + calamus OWL 2 QL query rewrite index
     ├── config.rs            # ~/.config/subtexture/punctum/config.toml (fallback ~/.config/punctum/config.toml)
     ├── model.rs             # Plackett-Luce slates, Bernoulli solo threshold, 2-term decay, velocity
-    ├── vectors.rs           # HTTP client over Pan's /vectors, /score, and /search routes (zero local vector copy)
+    ├── service_token.rs     # Outbound Subtexture service token cache (`git lex identity token --service punctumd`)
+    ├── vectors.rs           # HTTP client over Pan's /vectors, /score, and /search routes + Iris /percept/embed
     ├── probe.rs             # Unit-block-v2 balanced 6-channel 5-head L2 linear ensemble + 5-fold CV + 60/20/20 MMR
     ├── store.rs             # Append-only .nq ledger (with Oxigraph rebuild) + live `SERVICE punctum:score`
     ├── http.rs              # Axum 0.8 + utoipa Swagger UI + tessera bearer auth + 2h rolling telemetry
@@ -43,9 +44,9 @@ punctum/
 
 | Method & Route | Purpose |
 |---|---|
-| `GET /punctum/health` | Daemon status, `last2h` 24-bucket rolling telemetry, Pan URL, trial & scored-image counts |
+| `GET /punctum/health` | Daemon status, live `authMode` (`permissive` \| `enforced`), `last2h` 24-bucket rolling telemetry, Pan URL, trial & scored-image counts |
 | `GET /punctum/whoami` | Caller identity verified via `tessera` |
-| `GET /punctum/stores` | Registered `{org}/{store}` Punctum stores (`org`, `store`, `base`, `folder`, `as_of`) |
+| `GET /punctum/stores` | Registered `{org}/{store}` Punctum stores (`org`, `store`, `base`, `folder`, `graphs`, `as_of`; `folder` omitted for unauthorized callers in `enforced` mode) |
 | `GET /punctum/{org}/{store}/axes` | Configured preference axes with trial count, `probeScaling`, and held-out 5-fold `cvAccuracy` / `cvPairs` |
 | `GET /punctum/{org}/{store}/status` | Rescore timestamps, next rescore threshold, `probeScaling`, and 5-fold CV reliability per axis |
 | `POST /punctum/{org}/{store}/rescore` | Retrain balanced `unit-block-v2` probes and rescore Pan archives (`axis` optional) |

@@ -7,13 +7,14 @@
 //!   - `POST /pan/{org}/{store}/score` — in-place multi-index additive linear scoring
 //!     with live `pan:isRejected` exclusion and top / gray_zone / random slicing
 
-use crate::config::{EmbeddingSpec, DEFAULT_PRIMARY_INDEX};
+use crate::config::{EmbeddingSpec, DEFAULT_IRIS_PORT, DEFAULT_PRIMARY_INDEX};
+use crate::service_token::ServiceToken;
 use half::f16;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
-use std::sync::RwLock;
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 pub const DEFAULT_INDEX_NAME: &str = DEFAULT_PRIMARY_INDEX;
@@ -181,6 +182,14 @@ struct PanSearchHit {
     score: f64,
 }
 
+#[derive(Deserialize)]
+struct IrisEmbedResponse {
+    #[serde(default)]
+    vector: Vec<f32>,
+    #[serde(default)]
+    dim: usize,
+}
+
 /// Discover soul/store folders from Subtexture `stores.toml` (when present) and
 /// `~/.config/pan/config.yml` so operator/judge stores without active Git repos
 /// are mounted alongside Syrinx stores.
@@ -303,11 +312,39 @@ pub fn parse_f16_stream(
 
 pub struct PanClient {
     pan_url: String,
+    iris_url: String,
     embeddings: Vec<EmbeddingSpec>,
-    client: reqwest::blocking::Client,
+    client: Option<reqwest::blocking::Client>,
+    service_token: Arc<ServiceToken>,
     stores_cache: RwLock<(Option<Instant>, Vec<PanStoreMeta>)>,
     /// Last observed `(scored, excluded)` counts per `org/store` from unfiltered `POST /score`.
     store_stats: RwLock<HashMap<String, (usize, usize)>>,
+}
+
+fn build_blocking_http_client() -> reqwest::blocking::Client {
+    let make = || {
+        reqwest::blocking::Client::builder()
+            .timeout(Duration::from_secs(60))
+            .build()
+            .unwrap_or_else(|_| reqwest::blocking::Client::new())
+    };
+    if tokio::runtime::Handle::try_current().is_ok() {
+        std::thread::spawn(make)
+            .join()
+            .unwrap_or_else(|_| panic!("failed to initialize blocking HTTP client"))
+    } else {
+        make()
+    }
+}
+
+impl Drop for PanClient {
+    fn drop(&mut self) {
+        if let Some(client) = self.client.take() {
+            if tokio::runtime::Handle::try_current().is_ok() {
+                let _ = std::thread::spawn(move || drop(client)).join();
+            }
+        }
+    }
 }
 
 impl PanClient {
@@ -317,17 +354,59 @@ impl PanClient {
         } else {
             embeddings
         };
-        let client = reqwest::blocking::Client::builder()
-            .timeout(Duration::from_secs(60))
-            .build()
-            .unwrap_or_else(|_| reqwest::blocking::Client::new());
+        let client = build_blocking_http_client();
         Self {
             pan_url: pan_url.into().trim_end_matches('/').to_string(),
+            iris_url: format!("http://127.0.0.1:{DEFAULT_IRIS_PORT}"),
             embeddings,
-            client,
+            client: Some(client),
+            service_token: Arc::new(ServiceToken::punctumd()),
             stores_cache: RwLock::new((None, Vec::new())),
             store_stats: RwLock::new(HashMap::new()),
         }
+    }
+
+    fn http_client(&self) -> &reqwest::blocking::Client {
+        self.client
+            .as_ref()
+            .expect("PanClient blocking HTTP client active before drop")
+    }
+
+    pub fn with_iris_url(mut self, iris_url: impl Into<String>) -> Self {
+        self.iris_url = iris_url.into().trim_end_matches('/').to_string();
+        self
+    }
+
+    pub fn with_service_token(mut self, service_token: Arc<ServiceToken>) -> Self {
+        self.service_token = service_token;
+        self
+    }
+
+    pub fn iris_url(&self) -> &str {
+        &self.iris_url
+    }
+
+    pub fn service_token(&self) -> &Arc<ServiceToken> {
+        &self.service_token
+    }
+
+    fn send_with_service_token(
+        &self,
+        build: impl Fn(&reqwest::blocking::Client) -> reqwest::blocking::RequestBuilder,
+    ) -> Result<reqwest::blocking::Response, reqwest::Error> {
+        let token = self.service_token.get();
+        let client = self.http_client();
+        let mut req = build(client);
+        if let Some(ref tok) = token {
+            req = req.bearer_auth(tok);
+        }
+        let resp = req.send()?;
+        if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
+            if let Some(fresh) = self.service_token.refresh_on_401(token.as_deref()) {
+                return build(client).bearer_auth(&fresh).send();
+            }
+        }
+        Ok(resp)
     }
 
     pub fn embeddings(&self) -> &[EmbeddingSpec] {
@@ -439,9 +518,14 @@ impl PanClient {
         }
 
         let url = format!("{}/pan/stores", self.pan_url);
-        let Ok(resp) = self.client.get(&url).timeout(Duration::from_secs(10)).send() else {
+        let Ok(resp) = self
+            .send_with_service_token(|c| c.get(&url).timeout(Duration::from_secs(10)))
+        else {
             return self.cached_stores();
         };
+        if !resp.status().is_success() {
+            return self.cached_stores();
+        }
         let Ok(rows) = resp.json::<Vec<PanStoreApiRow>>() else {
             return self.cached_stores();
         };
@@ -576,7 +660,7 @@ impl PanClient {
                     ids: chunk,
                     format: "f16",
                 };
-                let Ok(resp) = self.client.post(&url).json(&req).send() else {
+                let Ok(resp) = self.send_with_service_token(|c| c.post(&url).json(&req)) else {
                     continue;
                 };
                 if !resp.status().is_success() {
@@ -625,17 +709,74 @@ impl PanClient {
     ) -> anyhow::Result<PanScoreResponse> {
         let url = format!("{}/pan/{org}/{store}/score", self.pan_url);
         let resp = self
-            .client
-            .post(&url)
-            .json(req)
-            .send()?
+            .send_with_service_token(|c| c.post(&url).json(req))?
             .error_for_status()?
             .json::<PanScoreResponse>()?;
         Ok(resp)
     }
 
+    /// Mark an image `isRejected: true` in `pand` (`POST /pan/media/{media_id}/set`).
+    /// Forwards `caller_authorization` when provided; otherwise attaches `ServiceToken`.
+    pub fn reject_media(
+        &self,
+        media_id: &str,
+        caller_authorization: Option<&str>,
+    ) -> Result<(), String> {
+        let pan_endpoint = format!("{}/pan/media/{media_id}/set", self.pan_url);
+        let payload = serde_json::json!({ "isRejected": true });
+        let resp = if let Some(auth) = caller_authorization {
+            self.http_client()
+                .post(&pan_endpoint)
+                .header(reqwest::header::AUTHORIZATION, auth)
+                .json(&payload)
+                .timeout(Duration::from_secs(10))
+                .send()
+                .map_err(|e| format!("could not reach pand at {pan_endpoint}: {e}"))?
+        } else {
+            self.send_with_service_token(|c| {
+                c.post(&pan_endpoint)
+                    .json(&payload)
+                    .timeout(Duration::from_secs(10))
+            })
+            .map_err(|e| format!("could not reach pand at {pan_endpoint}: {e}"))?
+        };
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let body = resp.text().unwrap_or_default();
+            return Err(format!("pand rejected set isRejected ({status}): {body}"));
+        }
+        Ok(())
+    }
+
+    /// Embed text via `iris` (`POST {iris_url}/percept/embed`) into the primary
+    /// multimodal embedding space, attaching `ServiceToken` when available.
+    pub fn embed_text(&self, text: &str) -> anyhow::Result<Vec<f32>> {
+        let url = format!("{}/percept/embed", self.iris_url);
+        let text_owned = text.to_string();
+        let resp = self
+            .send_with_service_token(|c| {
+                let form =
+                    reqwest::blocking::multipart::Form::new().text("text", text_owned.clone());
+                c.post(&url).multipart(form).timeout(Duration::from_secs(30))
+            })?
+            .error_for_status()?
+            .json::<IrisEmbedResponse>()?;
+        if resp.vector.is_empty() {
+            anyhow::bail!("iris /percept/embed returned an empty vector");
+        }
+        if resp.dim != 0 && resp.dim != resp.vector.len() {
+            anyhow::bail!(
+                "iris /percept/embed dim {} != vector length {}",
+                resp.dim,
+                resp.vector.len()
+            );
+        }
+        Ok(resp.vector)
+    }
+
     /// Search nearest archive images in `pand` by either text (embedded via `pand`'s
-    /// configured embedder) or a pre-computed primary vector, returning `(canonical_iri, similarity)`.
+    /// configured embedder, falling back to `iris` `/percept/embed`) or a pre-computed
+    /// primary vector, returning `(canonical_iri, similarity)`.
     pub fn search_neighbors(
         &self,
         pan_store: Option<&str>,
@@ -644,20 +785,37 @@ impl PanClient {
         k: usize,
     ) -> anyhow::Result<Vec<(String, f64)>> {
         let url = format!("{}/pan/search", self.pan_url);
+        let clamped_k = k.clamp(1, 100);
         let body = PanSearchRequest {
             store: pan_store,
             index: Some(self.primary_index()),
             text,
             vector,
-            k: k.clamp(1, 100),
+            k: clamped_k,
         };
-        let resp = self
-            .client
-            .post(&url)
-            .json(&body)
-            .send()?
-            .error_for_status()?
-            .json::<PanSearchResponse>()?;
+        let first = self
+            .send_with_service_token(|c| c.post(&url).json(&body))?
+            .error_for_status();
+        let resp = match first {
+            Ok(ok_resp) => ok_resp.json::<PanSearchResponse>()?,
+            Err(err) => {
+                if let (Some(txt), None) = (text, vector) {
+                    let embedded = self.embed_text(txt)?;
+                    let retry_body = PanSearchRequest {
+                        store: pan_store,
+                        index: Some(self.primary_index()),
+                        text: None,
+                        vector: Some(&embedded),
+                        k: clamped_k,
+                    };
+                    self.send_with_service_token(|c| c.post(&url).json(&retry_body))?
+                        .error_for_status()?
+                        .json::<PanSearchResponse>()?
+                } else {
+                    return Err(err.into());
+                }
+            }
+        };
 
         let fallback_store: Option<(String, String)> = pan_store.and_then(|s| {
             let mut parts = s.split('/');

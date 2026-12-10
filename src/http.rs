@@ -20,22 +20,105 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::{DateTime, FixedOffset};
-use oxigraph::model::GraphName;
+use oxigraph::model::{GraphName, NamedNode, NamedOrBlankNode};
 use oxigraph::sparql::results::{QueryResultsFormat, QueryResultsSerializer};
 use oxigraph::sparql::QueryResults;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+pub const READ_SCOPE: &str = "punctum:read";
+pub const WRITE_SCOPE: &str = "punctum:write";
+pub const AUTH_MODE_REFRESH_INTERVAL: Duration = Duration::from_secs(2);
+
+/// Bounded-TTL cache for [`tessera::AuthMode`] read from [`tessera::SubtexturePaths`].
+/// Re-checks every ~2 seconds and fails closed to [`tessera::AuthMode::Enforced`]
+/// whenever `config.toml` cannot be parsed or contains an unknown `auth_mode` value.
+pub struct AuthModeCache {
+    paths: Option<tessera::SubtexturePaths>,
+    ttl: Duration,
+    cached: Mutex<Option<(Instant, tessera::AuthMode)>>,
+}
+
+impl Default for AuthModeCache {
+    fn default() -> Self {
+        Self::from_env()
+    }
+}
+
+impl AuthModeCache {
+    pub fn from_env() -> Self {
+        Self {
+            paths: None,
+            ttl: AUTH_MODE_REFRESH_INTERVAL,
+            cached: Mutex::new(None),
+        }
+    }
+
+    pub fn for_paths(paths: tessera::SubtexturePaths) -> Self {
+        Self::for_paths_with_ttl(paths, AUTH_MODE_REFRESH_INTERVAL)
+    }
+
+    pub fn for_paths_with_ttl(paths: tessera::SubtexturePaths, ttl: Duration) -> Self {
+        Self {
+            paths: Some(paths),
+            ttl,
+            cached: Mutex::new(None),
+        }
+    }
+
+    pub fn invalidate(&self) {
+        if let Ok(mut guard) = self.cached.lock() {
+            *guard = None;
+        }
+    }
+
+    pub fn current(&self) -> tessera::AuthMode {
+        let mut guard = self.cached.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((at, mode)) = *guard {
+            if at.elapsed() < self.ttl {
+                return mode;
+            }
+        }
+        let resolved = match &self.paths {
+            Some(p) => p.auth_mode_from_file(),
+            None => tessera::SubtexturePaths::from_env().and_then(|p| p.auth_mode()),
+        };
+        let mode = match resolved {
+            Ok(m) => m,
+            Err(e) => {
+                eprintln!(
+                    "punctumd: auth_mode could not be read ({e}); failing closed to enforced"
+                );
+                tessera::AuthMode::Enforced
+            }
+        };
+        *guard = Some((Instant::now(), mode));
+        mode
+    }
+}
 
 pub struct App {
     pub stores: Vec<Arc<PunctumStore>>,
     pub pan: Arc<PanClient>,
     pub index: calamus::Index,
     pub keyring: tessera::Keyring,
+    pub auth_mode: AuthModeCache,
     pub started: DateTime<FixedOffset>,
     pub pan_url: String,
     pub port: u16,
     pub telemetry: Telemetry2h,
+}
+
+impl App {
+    pub fn current_auth_mode(&self) -> tessera::AuthMode {
+        self.auth_mode.current()
+    }
+
+    pub fn machine_owner(&self) -> Option<tessera::Owner> {
+        self.keyring.owner().ok().flatten()
+    }
 }
 
 const BUCKETS_2H: usize = 24;
@@ -163,17 +246,32 @@ fn error(code: StatusCode, msg: impl ToString) -> Response {
     (code, Json(ErrorBody { error: msg.to_string() })).into_response()
 }
 
+fn denial_response(denial: tessera::Denial) -> Response {
+    let status = StatusCode::from_u16(denial.http_status()).unwrap_or(StatusCode::FORBIDDEN);
+    let body = Json(ErrorBody {
+        error: denial.reason().to_string(),
+    });
+    match denial.www_authenticate() {
+        Some(www) => (status, [(header::WWW_AUTHENTICATE, www)], body).into_response(),
+        None => (status, body).into_response(),
+    }
+}
+
 fn find_store(app: &App, (org, name): &(String, String)) -> Result<Arc<PunctumStore>, Response> {
     app.stores
         .iter()
         .find(|s| s.org == *org && s.name == *name)
         .cloned()
         .ok_or_else(|| {
-            let known: Vec<String> = app.stores.iter().map(|s| s.store_slug()).collect();
-            error(
-                StatusCode::NOT_FOUND,
-                format!("no store {org}/{name}; stores here: {}", known.join(", ")),
-            )
+            if app.current_auth_mode().is_enforced() {
+                error(StatusCode::NOT_FOUND, format!("no store {org}/{name}"))
+            } else {
+                let known: Vec<String> = app.stores.iter().map(|s| s.store_slug()).collect();
+                error(
+                    StatusCode::NOT_FOUND,
+                    format!("no store {org}/{name}; stores here: {}", known.join(", ")),
+                )
+            }
         })
 }
 
@@ -245,28 +343,125 @@ pub struct ApiDoc;
 
 pub fn router(app: Shared) -> Router {
     use utoipa::OpenApi;
-    Router::new()
-        .route("/punctum/health", get(health))
-        .route("/punctum/whoami", get(whoami))
-        .route("/punctum/stores", get(list_stores))
+    let openapi_doc = ApiDoc::openapi();
+    let openapi_for_root = openapi_doc.clone();
+    let store_routes = Router::new()
         .route("/punctum/{org}/{store}/axes", get(get_axes))
         .route("/punctum/{org}/{store}/status", get(get_status))
         .route("/punctum/{org}/{store}/rescore", post(post_rescore))
         .route("/punctum/{org}/{store}/queue", get(get_queue))
         .route("/punctum/{org}/{store}/trials", post(post_trial))
         .route("/punctum/{org}/{store}/wins", get(get_wins))
-        .route("/punctum/{org}/{store}/attribution", get(get_attribution).post(post_attribution))
+        .route(
+            "/punctum/{org}/{store}/attribution",
+            get(get_attribution).post(post_attribution),
+        )
         .route("/punctum/{org}/{store}/score-text", post(post_score_text))
         .route("/punctum/{org}/{store}/reject", post(post_reject))
         .route("/punctum/{org}/{store}/advise", post(advise))
-        .route("/punctum/{org}/{store}/sparql", get(sparql_get).post(sparql_post))
+        .route(
+            "/punctum/{org}/{store}/sparql",
+            get(sparql_get).post(sparql_post),
+        )
+        .route_layer(axum::middleware::from_fn_with_state(
+            app.clone(),
+            enforce_store_access,
+        ));
+
+    Router::new()
+        .route("/punctum/health", get(health))
+        .route("/punctum/whoami", get(whoami))
+        .route("/punctum/stores", get(list_stores))
+        .route(
+            "/openapi.json",
+            get(move || {
+                let doc = openapi_for_root.clone();
+                async move { Json(doc) }
+            }),
+        )
+        .merge(store_routes)
         .merge(
             utoipa_swagger_ui::SwaggerUi::new("/punctum/swagger-ui")
-                .url("/punctum/api-docs/openapi.json", ApiDoc::openapi()),
+                .url("/punctum/api-docs/openapi.json", openapi_doc),
         )
         .layer(axum::middleware::from_fn_with_state(app.clone(), track_telemetry))
         .layer(axum::middleware::from_fn_with_state(app.clone(), identify))
         .with_state(app)
+}
+
+fn parse_store_route_path(path: &str) -> Option<(String, String, &str)> {
+    let rest = path.strip_prefix("/punctum/")?;
+    let (org, rest) = rest.split_once('/')?;
+    let (store, tail) = rest.split_once('/')?;
+    if org.is_empty() || store.is_empty() || tail.is_empty() {
+        return None;
+    }
+    Some((org.to_string(), store.to_string(), tail.trim_end_matches('/')))
+}
+
+async fn enforce_store_access(
+    State(app): State<Shared>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let Some((org, store, tail)) = parse_store_route_path(req.uri().path()) else {
+        return next.run(req).await;
+    };
+    let is_write = matches!(
+        *req.method(),
+        axum::http::Method::PUT | axum::http::Method::PATCH | axum::http::Method::DELETE
+    ) || (*req.method() == axum::http::Method::POST
+        && matches!(tail, "trials" | "reject" | "rescore" | "score-text"));
+
+    let mode = app.current_auth_mode();
+    let owner = app.machine_owner();
+    let caller = req.extensions().get::<Seen>().and_then(|s| s.0.as_ref());
+
+    if let Some(ps) = app.stores.iter().find(|s| s.org == org && s.name == store) {
+        let all_graphs = ps.graphs();
+        let trials_only: Vec<tessera::GraphDescriptor> = all_graphs
+            .iter()
+            .filter(|g| g.kind.as_deref() == Some("trials"))
+            .cloned()
+            .collect();
+        let route_graphs: &[tessera::GraphDescriptor] = match tail {
+            "wins" | "queue" => &trials_only,
+            _ => &all_graphs,
+        };
+        let check = if is_write {
+            tessera::check_store_write(
+                mode,
+                caller,
+                &ps.store_identity(),
+                WRITE_SCOPE,
+                owner.as_ref(),
+            )
+        } else {
+            tessera::check_store_read(
+                mode,
+                caller,
+                &ps.store_identity(),
+                route_graphs,
+                READ_SCOPE,
+                owner.as_ref(),
+            )
+        };
+        if let Err(denial) = check {
+            return denial_response(denial);
+        }
+    } else if mode.is_enforced() || (is_write && caller.is_some()) {
+        let fallback_id = tessera::StoreIdentity::new(&org, &store);
+        let check = if is_write {
+            tessera::check_store_write(mode, caller, &fallback_id, WRITE_SCOPE, owner.as_ref())
+        } else {
+            tessera::check_store_read(mode, caller, &fallback_id, &[], READ_SCOPE, owner.as_ref())
+        };
+        if let Err(denial) = check {
+            return denial_response(denial);
+        }
+    }
+
+    next.run(req).await
 }
 
 async fn track_telemetry(
@@ -369,7 +564,7 @@ async fn health(State(app): State<Shared>) -> Response {
         "port": app.port,
         "started": app.started.to_rfc3339(),
         "startedAt": app.started.to_rfc3339(),
-        "authMode": "permissive",
+        "authMode": app.current_auth_mode().as_str(),
         "probeScaling": crate::probe::PROBE_SCALING_VERSION,
         "panUrl": app.pan_url,
         "last2h": app.telemetry.snapshot_json(),
@@ -635,21 +830,51 @@ async fn get_queue(
 }
 
 #[utoipa::path(get, path = "/punctum/stores", tag = "meta", responses((status = 200)))]
-async fn list_stores(State(app): State<Shared>) -> Response {
+async fn list_stores(
+    State(app): State<Shared>,
+    axum::Extension(seen): axum::Extension<Seen>,
+) -> Response {
+    let mode = app.current_auth_mode();
+    let owner = app.machine_owner();
     let out: Vec<_> = app
         .stores
         .iter()
         .map(|s| {
-            serde_json::json!({
-                "org": s.org,
-                "store": s.name,
-                "base": s.base,
-                "folder": s.root,
-                "as_of": {
+            let graphs = s.graphs();
+            let trials_only: Vec<tessera::GraphDescriptor> = graphs
+                .iter()
+                .filter(|g| g.kind.as_deref() == Some("trials"))
+                .cloned()
+                .collect();
+            let readable = tessera::check_store_read(
+                mode,
+                seen.0.as_ref(),
+                &s.store_identity(),
+                if trials_only.is_empty() {
+                    &graphs
+                } else {
+                    &trials_only
+                },
+                READ_SCOPE,
+                owner.as_ref(),
+            )
+            .is_ok();
+            let mut obj = serde_json::Map::new();
+            obj.insert("org".into(), serde_json::json!(s.org));
+            obj.insert("store".into(), serde_json::json!(s.name));
+            obj.insert("base".into(), serde_json::json!(s.base));
+            if readable {
+                obj.insert("folder".into(), serde_json::json!(s.root));
+            }
+            obj.insert("graphs".into(), serde_json::json!(graphs));
+            obj.insert(
+                "as_of".into(),
+                serde_json::json!({
                     "loaded": app.started.to_rfc3339(),
                     "trials": s.trial_count(),
-                }
-            })
+                }),
+            );
+            serde_json::Value::Object(obj)
         })
         .collect();
     Json(out).into_response()
@@ -796,7 +1021,6 @@ async fn post_reject(
         .and_then(|v| v.to_str().ok())
         .map(String::from);
     let pan = Arc::clone(&app.pan);
-    let pan_url = app.pan_url.clone();
 
     let res = tokio::task::spawn_blocking(move || -> Result<RejectResponse, (StatusCode, String)> {
         let trimmed = req
@@ -813,28 +1037,8 @@ async fn post_reject(
         let full_iri = trimmed.to_string();
 
         // 1. Write `pan:isRejected true` to `pand` (single source of truth).
-        let pan_endpoint = format!("{}/pan/media/{media_id}/set", pan_url.trim_end_matches('/'));
-        let mut call = reqwest::blocking::Client::new()
-            .post(&pan_endpoint)
-            .json(&serde_json::json!({ "isRejected": true }))
-            .timeout(std::time::Duration::from_secs(10));
-        if let Some(auth) = auth_header {
-            call = call.header(header::AUTHORIZATION, auth);
-        }
-        let pan_resp = call.send().map_err(|e| {
-            (
-                StatusCode::BAD_GATEWAY,
-                format!("could not reach pand at {pan_endpoint}: {e}"),
-            )
-        })?;
-        if !pan_resp.status().is_success() {
-            let status = pan_resp.status();
-            let body = pan_resp.text().unwrap_or_default();
-            return Err((
-                StatusCode::BAD_GATEWAY,
-                format!("pand rejected set isRejected ({status}): {body}"),
-            ));
-        }
+        pan.reject_media(media_id, auth_header.as_deref())
+            .map_err(|msg| (StatusCode::BAD_GATEWAY, msg))?;
 
         // 2. Drop any taste score entry across all axes; `pand`'s live graph already excludes it on the next `/score`.
         if let Ok(mut scores) = ps.scores.write() {
@@ -1297,11 +1501,12 @@ async fn advise(
 )]
 async fn sparql_get(
     State(app): State<Shared>,
+    axum::Extension(seen): axum::Extension<Seen>,
     Path(id): Path<(String, String)>,
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
     match q.get("query") {
-        Some(text) => sparql(app, id, text.clone()).await,
+        Some(text) => sparql(app, seen, id, text.clone()).await,
         None => error(StatusCode::BAD_REQUEST, "missing ?query="),
     }
 }
@@ -1320,6 +1525,7 @@ async fn sparql_get(
 )]
 async fn sparql_post(
     State(app): State<Shared>,
+    axum::Extension(seen): axum::Extension<Seen>,
     Path(id): Path<(String, String)>,
     headers: axum::http::HeaderMap,
     body: String,
@@ -1339,7 +1545,7 @@ async fn sparql_post(
     } else {
         body
     };
-    sparql(app, id, text).await
+    sparql(app, seen, id, text).await
 }
 
 const PROLOGUE: &str = "PREFIX punctum: <https://repolex.ai/ontology/punctum/>\n\
@@ -1349,11 +1555,35 @@ PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>\n\
 PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>\n\
 PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>\n";
 
-async fn sparql(app: Shared, id: (String, String), text: String) -> Response {
+async fn sparql(app: Shared, seen: Seen, id: (String, String), text: String) -> Response {
     let ps = match find_store(&app, &id) {
         Ok(s) => s,
         Err(r) => return r,
     };
+    let mode = app.current_auth_mode();
+    let owner = app.machine_owner();
+    let all_graphs = ps.graphs();
+    let allowed = match tessera::permitted_graphs(
+        mode,
+        seen.0.as_ref(),
+        &ps.store_identity(),
+        &all_graphs,
+        READ_SCOPE,
+        owner.as_ref(),
+    ) {
+        Ok(list) => list,
+        Err(denial) => return denial_response(denial),
+    };
+    let mut allowed_nodes: Vec<NamedNode> = Vec::with_capacity(allowed.len());
+    for g in &allowed {
+        if let Ok(nn) = NamedNode::new(&g.graph) {
+            allowed_nodes.push(nn);
+        }
+    }
+    let full_store_access = !mode.is_enforced()
+        || seen.0.as_ref().is_some_and(|c| {
+            owner.as_ref().is_some_and(|mo| mo.matches(c)) || ps.store_identity().matches_caller(c)
+        });
     let result = tokio::task::spawn_blocking(move || -> Result<(Vec<u8>, &'static str), String> {
         let parser = spargebra::SparqlParser::new()
             .with_base_iri(&ps.base)
@@ -1372,11 +1602,20 @@ async fn sparql(app: Shared, id: (String, String), text: String) -> Response {
         .map_err(|e| format!("SPARQL error: refused, cannot prepare this query: {e}"))?;
         let evaluator = ps.sparql_evaluator().map_err(|e| e.to_string())?;
         let mut prepared = evaluator.for_query(query);
-        prepared.dataset_mut().set_default_graph(vec![
-            GraphName::DefaultGraph,
-            GraphName::NamedNode(ps.trials_graph.clone()),
-            GraphName::NamedNode(ps.landscape_graph.clone()),
-        ]);
+        let mut default_graphs = vec![GraphName::DefaultGraph];
+        for nn in &allowed_nodes {
+            default_graphs.push(GraphName::NamedNode(nn.clone()));
+        }
+        prepared.dataset_mut().set_default_graph(default_graphs);
+        if !full_store_access {
+            prepared.dataset_mut().set_available_named_graphs(
+                allowed_nodes
+                    .iter()
+                    .cloned()
+                    .map(NamedOrBlankNode::NamedNode)
+                    .collect::<Vec<_>>(),
+            );
+        }
         let results = prepared
             .on_store(&ps.store)
             .execute()
