@@ -47,7 +47,7 @@ impl IdentityFixture {
         let signing_key = SigningKey::from_bytes(&[seed_byte; 32]);
         let x_b64 = URL_SAFE_NO_PAD.encode(signing_key.verifying_key().to_bytes());
         let kid = std::iter::repeat_n(hex_char, 40).collect::<String>();
-        let subject = format!("https://repolex.ai/{squad}/{user}/soul/Soul/{user}");
+        let subject = format!("https://subtexture.org/{squad}/{user}/soul/Soul/{user}");
         Self {
             squad,
             user,
@@ -233,7 +233,7 @@ async fn permissive_vs_enforced_auth_gates_and_stores_redaction() {
     std::fs::write(
         bob_dir.join(".lex/repo.yml"),
         format!(
-            "squad: {}\nusername: {}\ngenesis_sha: {}\nvisibility: shared\nreadable_by:\n  - https://repolex.ai/alpha\n",
+            "squad: {}\nusername: {}\ngenesis_sha: {}\nvisibility: shared\nreadable_by:\n  - https://subtexture.org/alpha\n",
             bob.squad, bob.user, bob.kid
         ),
     )
@@ -287,10 +287,10 @@ async fn permissive_vs_enforced_auth_gates_and_stores_redaction() {
         "trialFormat": "duel",
         "trialOutcome": "selected",
         "candidates": [
-            { "imageId": "https://repolex.ai/alpha/alice/pan/Image/img-0001", "slotIndex": 0 },
-            { "imageId": "https://repolex.ai/alpha/alice/pan/Image/img-0002", "slotIndex": 1 }
+            { "imageId": "https://subtexture.org/alpha/alice/pan/Image/img-0001", "slotIndex": 0 },
+            { "imageId": "https://subtexture.org/alpha/alice/pan/Image/img-0002", "slotIndex": 1 }
         ],
-        "winnerId": "https://repolex.ai/alpha/alice/pan/Image/img-0001",
+        "winnerId": "https://subtexture.org/alpha/alice/pan/Image/img-0001",
         "decisionMilliseconds": 920
     });
     let resp = http
@@ -324,14 +324,14 @@ async fn permissive_vs_enforced_auth_gates_and_stores_redaction() {
     assert!(stores_perm[0].get("folder").is_some());
     assert_eq!(
         stores_perm[0]["graphs"][0]["graph"],
-        "https://repolex.ai/alpha/alice/punctum/NamedGraph/trials"
+        "https://subtexture.org/alpha/alice/punctum/NamedGraph/trials"
     );
     assert_eq!(stores_perm[0]["graphs"][0]["kind"], "trials");
     assert_eq!(stores_perm[0]["graphs"][0]["visibility"], "private");
     assert_eq!(stores_perm[1]["graphs"][0]["visibility"], "shared");
     assert_eq!(
         stores_perm[1]["graphs"][0]["readableBy"][0],
-        "https://repolex.ai/alpha"
+        "https://subtexture.org/alpha"
     );
 
     // 2. Malformed auth_mode in config.toml MUST fail closed to Enforced!
@@ -796,7 +796,7 @@ async fn service_token_caches_refreshes_once_on_401_and_authenticates_pand_and_i
         // Subsequent calls reuse cached "fresh-service-token" on first attempt with zero extra mints!
         let vecs = pan_run.fetch_vectors_for_index(
             "qwen3-vl-embedding-2b",
-            &["https://repolex.ai/alpha/alice/pan/Image/img-0001".to_string()],
+            &["https://subtexture.org/alpha/alice/pan/Image/img-0001".to_string()],
         );
         assert_eq!(vecs.len(), 1);
 

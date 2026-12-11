@@ -20,13 +20,13 @@ path = "src/bin/punctum.rs"
 
 [dependencies]
 # Shared identity and path resolution across Subtexture daemons (pand, raveld, horaed, syrinx).
-tessera = { git = "https://github.com/subtexture-org/tessera", rev = "b3d83914aa6b138a94a6b5d145eaed670c862125" }
+tessera = { git = "https://github.com/subtexture-org/tessera", tag = "v0.2.0" }
 # Oxigraph 0.5.6 with RDF 1.2 triple terms for candidate slotIndex / priorScore annotations.
 oxigraph = { version = "0.5.6", features = ["rdf-12"] }
 spargebra = { version = "0.4.6", features = ["sparql-12"] }
 oxiri = "0.2"
 # Shared OWL 2 QL query rewriter.
-calamus = { git = "https://github.com/subtexture-org/calamus", rev = "3d94fd0", features = ["turtle"] }
+calamus = { git = "https://github.com/subtexture-org/calamus", tag = "v0.2.0", features = ["turtle"] }
 
 anyhow = "1"
 serde = { version = "1", features = ["derive"] }

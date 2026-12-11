@@ -971,7 +971,7 @@ async fn post_trial(
 #[derive(Deserialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct RejectRequest {
-    /// Canonical Pan image IRI (`https://repolex.ai/.../pan/Image/{id}`) or media id.
+    /// Canonical Pan image IRI (`https://subtexture.org/.../pan/Image/{id}`) or media id.
     pub image_id: String,
     /// Optional active screen format (`solo` | `duel` | `quad`); when provided,
     /// returns a fresh replacement slate immediately so the UI can discard & reshuffle.
@@ -1515,7 +1515,7 @@ async fn sparql_get(
     post,
     path = "/punctum/{org}/{store}/sparql",
     tag = "query",
-    description = "Read-only SPARQL 1.2 endpoint over a judge's Punctum Oxigraph store, with virtual `SERVICE punctum:score` joining live in-memory preference scores (`punctum:globalScore`, `punctum:storePercentile`, `punctum:uncertainty`, optional `punctum:axis`). Prefixes `punctum:`, `subtexture:`, `pan:`, `rdf:`, `rdfs:`, `xsd:` are pre-bound.\n\n**Example 1 — Score for one image IRI (returns empty bindings if unscored or rejected; wrap in OPTIONAL for a fallback):**\n```sparql\nSELECT ?g ?p ?u WHERE {\n  SERVICE punctum:score {\n    <https://repolex.ai/acme/maker/pan/Image/EXAMPLE> punctum:globalScore ?g ;\n      punctum:storePercentile ?p ;\n      punctum:uncertainty ?u .\n  }\n}\n```\n\n**Example 2 — Top 20 highest-scoring images:**\n```sparql\nSELECT ?img ?g ?p ?u WHERE {\n  SERVICE punctum:score {\n    ?img punctum:globalScore ?g ; punctum:storePercentile ?p ; punctum:uncertainty ?u .\n  }\n} ORDER BY DESC(?g) LIMIT 20\n```\n\n**Example 3 — Count recorded trials:**\n```sparql\nSELECT (COUNT(?t) AS ?trials) WHERE { ?t a punctum:Trial }\n```",
+    description = "Read-only SPARQL 1.2 endpoint over a judge's Punctum Oxigraph store, with virtual `SERVICE punctum:score` joining live in-memory preference scores (`punctum:globalScore`, `punctum:storePercentile`, `punctum:uncertainty`, optional `punctum:axis`). Prefixes `punctum:`, `subtexture:`, `pan:`, `rdf:`, `rdfs:`, `xsd:` are pre-bound.\n\n**Example 1 — Score for one image IRI (returns empty bindings if unscored or rejected; wrap in OPTIONAL for a fallback):**\n```sparql\nSELECT ?g ?p ?u WHERE {\n  SERVICE punctum:score {\n    <https://subtexture.org/acme/maker/pan/Image/EXAMPLE> punctum:globalScore ?g ;\n      punctum:storePercentile ?p ;\n      punctum:uncertainty ?u .\n  }\n}\n```\n\n**Example 2 — Top 20 highest-scoring images:**\n```sparql\nSELECT ?img ?g ?p ?u WHERE {\n  SERVICE punctum:score {\n    ?img punctum:globalScore ?g ; punctum:storePercentile ?p ; punctum:uncertainty ?u .\n  }\n} ORDER BY DESC(?g) LIMIT 20\n```\n\n**Example 3 — Count recorded trials:**\n```sparql\nSELECT (COUNT(?t) AS ?trials) WHERE { ?t a punctum:Trial }\n```",
     params(
         ("org" = String, Path, description = "the store's org"),
         ("store" = String, Path, description = "the store's username")
@@ -1548,9 +1548,9 @@ async fn sparql_post(
     sparql(app, seen, id, text).await
 }
 
-const PROLOGUE: &str = "PREFIX punctum: <https://repolex.ai/ontology/punctum/>\n\
-PREFIX subtexture: <https://repolex.ai/ontology/subtexture/>\n\
-PREFIX pan: <https://repolex.ai/ontology/pan/>\n\
+const PROLOGUE: &str = "PREFIX punctum: <https://subtexture.org/ontology/punctum/>\n\
+PREFIX subtexture: <https://subtexture.org/ontology/subtexture/>\n\
+PREFIX pan: <https://subtexture.org/ontology/pan/>\n\
 PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>\n\
 PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>\n\
 PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>\n";

@@ -1,14 +1,14 @@
-@prefix punctum:    <https://repolex.ai/ontology/punctum/> .
-@prefix subtexture: <https://repolex.ai/ontology/subtexture/> .
+@prefix punctum:    <https://subtexture.org/ontology/punctum/> .
+@prefix subtexture: <https://subtexture.org/ontology/subtexture/> .
 @prefix owl:        <http://www.w3.org/2002/07/owl#> .
 @prefix rdf:        <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
 @prefix rdfs:       <http://www.w3.org/2000/01/rdf-schema#> .
 @prefix xsd:        <http://www.w3.org/2001/XMLSchema#> .
 
-<https://repolex.ai/ontology/punctum> a owl:Ontology ;
+<https://subtexture.org/ontology/punctum> a owl:Ontology ;
     rdfs:label "Punctum Ontology" ;
     rdfs:comment "Non-verbal preference trials, cross-judge experiments, coordinate gray-zone regions, and live SPARQL score joins across Subtexture media stores." ;
-    owl:imports <https://repolex.ai/ontology/subtexture> ;
+    owl:imports <https://subtexture.org/ontology/subtexture> ;
     owl:versionInfo "0.2.0" .
 
 punctum:NamedGraph a owl:Class ;

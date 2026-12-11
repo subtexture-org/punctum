@@ -3,7 +3,7 @@
 //!      with `<punctum/NamedGraph/trials>` and `<punctum/NamedGraph/landscape>`
 //!      described in the unnamed graph (`punctum:NamedGraph`, `owner`, `visibility`).
 //!   2. In-memory live score table backed by binary/JSON sidecars (`models/scores.json`),
-//!      joined dynamically into SPARQL via `SERVICE <https://repolex.ai/ontology/punctum/score>`
+//!      joined dynamically into SPARQL via `SERVICE <https://subtexture.org/ontology/punctum/score>`
 //!      (`ScoreServiceHandler`) so rapid swipe retraining never rewrites 250k+ graph triples.
 
 use crate::model::{
@@ -27,8 +27,8 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
-pub const PUNCTUM_NS: &str = "https://repolex.ai/ontology/punctum/";
-pub const SCORE_SERVICE_IRI: &str = "https://repolex.ai/ontology/punctum/score";
+pub const PUNCTUM_NS: &str = "https://subtexture.org/ontology/punctum/";
+pub const SCORE_SERVICE_IRI: &str = "https://subtexture.org/ontology/punctum/score";
 
 pub fn now() -> DateTime<FixedOffset> {
     Local::now().fixed_offset()
@@ -311,7 +311,7 @@ impl PunctumStore {
     pub fn open(org: impl Into<String>, name: impl Into<String>, root: &Path) -> anyhow::Result<Self> {
         let org = org.into();
         let name = name.into();
-        let base = format!("https://repolex.ai/{org}/{name}/");
+        let base = format!("https://subtexture.org/{org}/{name}/");
         let data_dir = root.join(".punctum/_ignore");
         let oxi_dir = data_dir.join("oxigraph");
         let trials_dir = data_dir.join("trials");
@@ -339,7 +339,7 @@ impl PunctumStore {
 
         // Describe both named graphs in the store's unnamed graph (Subtexture Standard §6):
         // - `trials` defaults to `.lex/repo.yml` `visibility`/`access` when present, else `private`.
-        // - `landscape` defaults to `shared` with `readableBy <https://repolex.ai/{org}>`
+        // - `landscape` defaults to `shared` with `readableBy <https://subtexture.org/{org}>`
         //   so peers in the same org can read advisory regions/axes under tessera::check_read.
         for (g, default_vis) in [(&trials_graph, trials_default_vis), (&landscape_graph, "shared")] {
             let subj = NamedOrBlankNode::NamedNode(g.clone());
@@ -378,7 +378,7 @@ impl PunctumStore {
                     .next()
                     .is_none()
                 {
-                    if let Ok(squad_iri) = NamedNode::new(format!("https://repolex.ai/{org}")) {
+                    if let Ok(squad_iri) = NamedNode::new(format!("https://subtexture.org/{org}")) {
                         store.insert(&Quad::new(
                             subj,
                             p_readable_by.clone(),
@@ -554,7 +554,7 @@ impl PunctumStore {
         tessera::StoreIdentity::new(&self.org, &self.name).with_genesis(self.genesis.as_deref())
     }
 
-    /// Owning Soul IRI (`https://repolex.ai/{org}/{name}/soul/Soul/{name}`), or
+    /// Owning Soul IRI (`https://subtexture.org/{org}/{name}/soul/Soul/{name}`), or
     /// `None` for an ownerless standalone `default/default` store.
     pub fn owner_soul_iri(&self) -> Option<String> {
         if self.org == "default"
@@ -604,7 +604,7 @@ impl PunctumStore {
         let owner = self.owner_soul_iri();
         let mut landscape_rb = Vec::new();
         if self.org != "default" {
-            landscape_rb.push(format!("https://repolex.ai/{}", self.org));
+            landscape_rb.push(format!("https://subtexture.org/{}", self.org));
         }
 
         vec![
@@ -1263,7 +1263,7 @@ impl PunctumStore {
         let Some(all_rows) = resp.all else {
             return;
         };
-        let prefix = format!("https://repolex.ai/{}/{}/pan/Image/", st.org, st.store);
+        let prefix = format!("https://subtexture.org/{}/{}/pan/Image/", st.org, st.store);
         if let Ok(mut guard) = self.scores.write() {
             guard.retain(|k, _| !k.starts_with(&prefix));
             for row in all_rows {
@@ -1301,7 +1301,7 @@ impl PunctumStore {
 
         let inferred_store: Option<String> = pan_store_filter.map(String::from).or_else(|| {
             let sid = set_id?;
-            let rest = sid.strip_prefix("https://repolex.ai/")?;
+            let rest = sid.strip_prefix("https://subtexture.org/")?;
             let mut parts = rest.split('/');
             let org = parts.next()?;
             let st = parts.next()?;
@@ -1504,7 +1504,7 @@ impl PunctumStore {
             return None;
         }
         let extra_bare: HashSet<&str> = extra_bare_all_stores.iter().map(String::as_str).collect();
-        let store_prefix = pan_store_filter.map(|slug| format!("https://repolex.ai/{slug}/pan/Image/"));
+        let store_prefix = pan_store_filter.map(|slug| format!("https://subtexture.org/{slug}/pan/Image/"));
 
         let mut eligible: Vec<crate::probe::ShortlistCandidate> = Vec::new();
         for (iri, sc) in map {
@@ -1778,7 +1778,7 @@ impl PunctumStore {
     }
 
     /// Resolve a full Pan IRI, `{org}/{store}/{id}` shorthand, or bare `<id>` into
-    /// a canonical `https://repolex.ai/{org}/{store}/pan/Image/{id}` IRI.
+    /// a canonical `https://subtexture.org/{org}/{store}/pan/Image/{id}` IRI.
     pub fn resolve_image_iri(&self, raw: &str, pan_store_hint: Option<&str>) -> Option<String> {
         let trimmed = raw.trim().trim_start_matches('<').trim_end_matches('>');
         if trimmed.is_empty() {
@@ -1937,7 +1937,7 @@ impl PunctumStore {
         let store_prefix = pan_store_filter
             .map(|s| s.trim().trim_matches('/').to_string())
             .filter(|s| !s.is_empty())
-            .map(|s| format!("https://repolex.ai/{s}/pan/Image/"));
+            .map(|s| format!("https://subtexture.org/{s}/pan/Image/"));
 
         let score_map: HashMap<String, ImageScore> = self
             .scores_by_axis
@@ -2183,7 +2183,7 @@ impl PunctumStore {
 }
 
 fn extract_pan_store_key(iri: &str) -> Option<String> {
-    let rest = iri.strip_prefix("https://repolex.ai/")?;
+    let rest = iri.strip_prefix("https://subtexture.org/")?;
     let mut parts = rest.split('/');
     let org = parts.next()?;
     let store = parts.next()?;
@@ -2373,10 +2373,10 @@ mod tests {
         let tmp = tempfile::tempdir().expect("tempdir");
         let ps = PunctumStore::open("acme", "judge", tmp.path()).expect("open store");
 
-        let img_a = "https://repolex.ai/acme/maker/pan/Image/frame-aaaa1111";
-        let img_b = "https://repolex.ai/acme/maker/pan/Image/frame-bbbb2222";
-        let img_c = "https://repolex.ai/acme/studio/pan/Image/frame-cccc3333";
-        let img_d = "https://repolex.ai/acme/gallery/pan/Image/frame-dddd4444";
+        let img_a = "https://subtexture.org/acme/maker/pan/Image/frame-aaaa1111";
+        let img_b = "https://subtexture.org/acme/maker/pan/Image/frame-bbbb2222";
+        let img_c = "https://subtexture.org/acme/studio/pan/Image/frame-cccc3333";
+        let img_d = "https://subtexture.org/acme/gallery/pan/Image/frame-dddd4444";
 
         let trial = TrialRecord {
             id: "trial-testquad-01".into(),
@@ -2402,7 +2402,7 @@ mod tests {
         ps.record_trial(&trial).expect("record quad trial");
         assert_eq!(ps.trial_count(), 1);
 
-        // Verify `<NamedGraph/landscape>` declares `readableBy <https://repolex.ai/acme>`!
+        // Verify `<NamedGraph/landscape>` declares `readableBy <https://subtexture.org/acme>`!
         let p_rb = NamedNode::new(format!("{PUNCTUM_NS}readableBy")).unwrap();
         let lg_subj = NamedOrBlankNode::NamedNode(ps.landscape_graph.clone());
         let rb_quads: Vec<_> = ps
@@ -2416,7 +2416,7 @@ mod tests {
             .flatten()
             .collect();
         assert_eq!(rb_quads.len(), 1);
-        assert_eq!(rb_quads[0].object.to_string(), "<https://repolex.ai/acme>");
+        assert_eq!(rb_quads[0].object.to_string(), "<https://subtexture.org/acme>");
 
         // Query both the stored RDF 1.2 trial AND the live `SERVICE punctum:score` join!
         let sparql = format!(
