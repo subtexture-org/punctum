@@ -16,7 +16,7 @@ pub mod vectors;
 /// Punctum's own ontology, compiled in.
 pub const PUNCTUM_TTL: &str = include_str!("../ontology/punctum.ttl");
 
-/// Shared Subtexture base ontology (`repolex-ai/subtexture/ontology/subtexture.ttl`).
+/// Shared Subtexture base ontology (`subtexture-org/subtexture/ontology/subtexture.ttl`).
 pub const SUBTEXTURE_TTL: &str = include_str!("../ontology/subtexture.ttl");
 
 pub const SUBTEXTURE_NS: &str = "https://repolex.ai/ontology/subtexture/";
