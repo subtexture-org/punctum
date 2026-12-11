@@ -1,11 +1,11 @@
-@prefix subtexture: <https://repolex.ai/ontology/subtexture/> .
+@prefix subtexture: <https://subtexture.org/ontology/subtexture/> .
 @prefix owl:        <http://www.w3.org/2002/07/owl#> .
 @prefix rdf:        <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
 @prefix rdfs:       <http://www.w3.org/2000/01/rdf-schema#> .
 @prefix xsd:        <http://www.w3.org/2001/XMLSchema#> .
 @prefix sd:         <http://www.w3.org/ns/sparql-service-description#> .
 
-<https://repolex.ai/ontology/subtexture> a owl:Ontology ;
+<https://subtexture.org/ontology/subtexture> a owl:Ontology ;
     rdfs:label "Subtexture Base Ontology" ;
     rdfs:comment "The foundational base ontology for the Subtexture ecosystem: Thing, Set, Query, NamedGraph, and the universal Thing properties." ;
     owl:versionInfo "0.8.0" .

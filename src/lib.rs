@@ -19,7 +19,7 @@ pub const PUNCTUM_TTL: &str = include_str!("../ontology/punctum.ttl");
 /// Shared Subtexture base ontology (`subtexture-org/subtexture/ontology/subtexture.ttl`).
 pub const SUBTEXTURE_TTL: &str = include_str!("../ontology/subtexture.ttl");
 
-pub const SUBTEXTURE_NS: &str = "https://repolex.ai/ontology/subtexture/";
+pub const SUBTEXTURE_NS: &str = "https://subtexture.org/ontology/subtexture/";
 
 /// Build the `calamus` OWL 2 QL query rewrite index from `subtexture.ttl` + `punctum.ttl`.
 pub fn query_index() -> Result<calamus::Index, String> {

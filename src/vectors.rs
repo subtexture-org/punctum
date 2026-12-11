@@ -250,10 +250,14 @@ pub fn discover_pan_stores_from_config() -> Vec<PanStoreDir> {
     out
 }
 
-/// Parse `https://repolex.ai/{org}/{store}/pan/Image/{bare_id}` into `(org, store, bare_id)`.
+/// Parse `https://subtexture.org/{org}/{store}/pan/Image/{bare_id}` into `(org, store, bare_id)`.
 pub fn parse_pan_image_iri(iri: &str) -> Option<(String, String, String)> {
     let trimmed = iri.trim().trim_start_matches('<').trim_end_matches('>');
-    let rest = trimmed.strip_prefix("https://repolex.ai/")?;
+    // An address under the earlier root, from a trial recorded before the
+    // move, names the same image.
+    let rest = trimmed
+        .strip_prefix("https://subtexture.org/")
+        .or_else(|| trimmed.strip_prefix("https://repolex.ai/"))?;
     let mut parts = rest.split('/');
     let org = parts.next()?.to_string();
     let store = parts.next()?.to_string();
@@ -267,7 +271,7 @@ pub fn parse_pan_image_iri(iri: &str) -> Option<(String, String, String)> {
 }
 
 pub fn canonical_image_iri(org: &str, store: &str, bare_id: &str) -> String {
-    format!("https://repolex.ai/{org}/{store}/pan/Image/{bare_id}")
+    format!("https://subtexture.org/{org}/{store}/pan/Image/{bare_id}")
 }
 
 /// Parse `pand`'s binary `format=f16` stream:
@@ -838,8 +842,10 @@ impl PanClient {
         let mut out = Vec::with_capacity(resp.hits.len());
         for h in resp.hits {
             let raw = h.id.trim().trim_start_matches('<').trim_end_matches('>');
-            let iri = if raw.starts_with("https://repolex.ai/") {
+            let iri = if raw.starts_with("https://subtexture.org/") {
                 raw.to_string()
+            } else if let Some(rest) = raw.strip_prefix("https://repolex.ai/") {
+                format!("https://subtexture.org/{rest}")
             } else if let Some(bare) = raw.rsplit('/').next() {
                 if let Some((ref o, ref s)) = fallback_store {
                     canonical_image_iri(o, s, bare)
@@ -867,6 +873,13 @@ pub fn l2_normalize_in_place(v: &mut [f32]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_image_address_under_the_earlier_root_names_the_same_image() {
+        let now = parse_pan_image_iri("https://subtexture.org/alpha/alice/pan/Image/abcd2345");
+        assert_eq!(now, Some(("alpha".into(), "alice".into(), "abcd2345".into())));
+        assert_eq!(parse_pan_image_iri("<https://repolex.ai/alpha/alice/pan/Image/abcd2345>"), now);
+    }
 
     #[test]
     fn parse_f16_stream_roundtrip() {

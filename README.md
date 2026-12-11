@@ -32,7 +32,7 @@ punctum/
 
 ## Design Pillars
 
-1. **Pan stays pure media; Punctum owns taste:** Pan stores pixels, XMP birth certificates, captions, 13 scene-grammar channels, VLM technical/anatomy critiques, and multimodal vectors. Punctum references images strictly by canonical Pan IRIs (`https://repolex.ai/{squad}/{store}/pan/Image/{id}`).
+1. **Pan stays pure media; Punctum owns taste:** Pan stores pixels, XMP birth certificates, captions, 13 scene-grammar channels, VLM technical/anatomy critiques, and multimodal vectors. Punctum references images strictly by canonical Pan IRIs (`https://subtexture.org/{squad}/{store}/pan/Image/{id}`).
 2. **Graph truth + binary score sidecars + inline SPARQL (`SERVICE punctum:score`):**
    - Immutable `Trial`, `Run`, `Experiment`, `Stimulus`, and `Region` records live in `.punctum/_ignore/trials/*.nq` and Oxigraph (`<punctum/NamedGraph/trials>` = `private`, `<punctum/NamedGraph/landscape>` = `shared`).
    - Ephemeral per-image float scores (`globalScore`, `storePercentile`, `uncertainty`) live in memory/sidecars and join directly inside SPARQL via `SERVICE punctum:score` — zero RocksDB churn across 250k–1M images.

@@ -1184,7 +1184,7 @@ mod tests {
         let mut iris_a = Vec::new();
         let mut iris_b = Vec::new();
         for i in 0..10 {
-            let iri = format!("https://repolex.ai/acme/maker/pan/Image/a{i}");
+            let iri = format!("https://subtexture.org/acme/maker/pan/Image/a{i}");
             let mut q = vec![1.0, 0.05 * i as f32, 0.0, 0.0];
             l2_normalize_in_place(&mut q);
             let mut d = vec![0.0, 1.0, 0.05 * i as f32, 0.0, 0.0, 0.0];
@@ -1195,7 +1195,7 @@ mod tests {
             all_iris.push(iri);
         }
         for i in 0..10 {
-            let iri = format!("https://repolex.ai/acme/maker/pan/Image/b{i}");
+            let iri = format!("https://subtexture.org/acme/maker/pan/Image/b{i}");
             let mut q = vec![0.0, 0.0, 1.0, 0.05 * i as f32];
             l2_normalize_in_place(&mut q);
             let mut d = vec![0.0, 0.0, 0.0, 1.0, 0.05 * i as f32, 0.0];
@@ -1340,8 +1340,8 @@ mod tests {
         // 8 images WITH optional raw affect (high feature[0] around +1000 -> liked),
         // 8 images WITHOUT optional raw affect (neutral qwen -> disliked).
         for i in 0..8 {
-            let iri_pos = format!("https://repolex.ai/acme/studio/pan/Image/face_{i}");
-            let iri_neg = format!("https://repolex.ai/acme/studio/pan/Image/noface_{i}");
+            let iri_pos = format!("https://subtexture.org/acme/studio/pan/Image/face_{i}");
+            let iri_neg = format!("https://subtexture.org/acme/studio/pan/Image/noface_{i}");
             qwen_vecs.insert(iri_pos.clone(), vec![1.0, 0.0, 0.0, 0.0]);
             qwen_vecs.insert(iri_neg.clone(), vec![1.0, 0.0, 0.0, 0.0]);
             // Large unnormalized scale (1000.0 + jitter) to prove raw standardization works.
@@ -1351,9 +1351,9 @@ mod tests {
 
             if i < 6 {
                 trials.push(TrialRecord {
-                    id: format!("https://repolex.ai/acme/judge/punctum/Trial/p{i}"),
-                    run_id: Some("https://repolex.ai/acme/judge/punctum/Run/r1".into()),
-                    axis_id: "https://repolex.ai/acme/judge/punctum/Axis/punctum".into(),
+                    id: format!("https://subtexture.org/acme/judge/punctum/Trial/p{i}"),
+                    run_id: Some("https://subtexture.org/acme/judge/punctum/Run/r1".into()),
+                    axis_id: "https://subtexture.org/acme/judge/punctum/Axis/punctum".into(),
                     stimulus_id: None,
                     trial_format: TrialFormat::Solo,
                     trial_outcome: TrialOutcome::Liked,
@@ -1370,9 +1370,9 @@ mod tests {
                     }],
                 });
                 trials.push(TrialRecord {
-                    id: format!("https://repolex.ai/acme/judge/punctum/Trial/n{i}"),
-                    run_id: Some("https://repolex.ai/acme/judge/punctum/Run/r1".into()),
-                    axis_id: "https://repolex.ai/acme/judge/punctum/Axis/punctum".into(),
+                    id: format!("https://subtexture.org/acme/judge/punctum/Trial/n{i}"),
+                    run_id: Some("https://subtexture.org/acme/judge/punctum/Run/r1".into()),
+                    axis_id: "https://subtexture.org/acme/judge/punctum/Axis/punctum".into(),
                     stimulus_id: None,
                     trial_format: TrialFormat::Solo,
                     trial_outcome: TrialOutcome::Disliked,
@@ -1425,8 +1425,8 @@ mod tests {
 
         // Held-out image with face_7 must score clearly above held-out noface_7.
         let scores = probe.score_multi_vectors(&by_idx, &all_iris);
-        let s_face = scores["https://repolex.ai/acme/studio/pan/Image/face_7"].global_score;
-        let s_noface = scores["https://repolex.ai/acme/studio/pan/Image/noface_7"].global_score;
+        let s_face = scores["https://subtexture.org/acme/studio/pan/Image/face_7"].global_score;
+        let s_noface = scores["https://subtexture.org/acme/studio/pan/Image/noface_7"].global_score;
         assert!(
             s_face > s_noface + 0.08,
             "expected optional present_bias separation: face={s_face:.3} vs noface={s_noface:.3}"
@@ -1436,8 +1436,8 @@ mod tests {
         let attr = probe
             .attribute_pair(
                 "punctum",
-                "https://repolex.ai/acme/studio/pan/Image/face_7",
-                Some("https://repolex.ai/acme/studio/pan/Image/noface_7"),
+                "https://subtexture.org/acme/studio/pan/Image/face_7",
+                Some("https://subtexture.org/acme/studio/pan/Image/noface_7"),
                 &by_idx,
             )
             .expect("attribution succeeds");
@@ -1464,8 +1464,8 @@ mod tests {
         let mut trials = Vec::new();
 
         for i in 0..30 {
-            let win_iri = format!("https://repolex.ai/acme/maker/pan/Image/win_{i}");
-            let lose_iri = format!("https://repolex.ai/acme/maker/pan/Image/lose_{i}");
+            let win_iri = format!("https://subtexture.org/acme/maker/pan/Image/win_{i}");
+            let lose_iri = format!("https://subtexture.org/acme/maker/pan/Image/lose_{i}");
 
             let mut sw: Vec<f32> = (0..scene_dim).map(|j| if j < 8 { 1.0 } else { rng.gen_range(-0.15..0.15) }).collect();
             let mut sl: Vec<f32> = (0..scene_dim).map(|j| if j < 8 { -1.0 } else { rng.gen_range(-0.15..0.15) }).collect();
@@ -1539,8 +1539,8 @@ mod tests {
         let attr = probe
             .attribute_pair(
                 "punctum",
-                "https://repolex.ai/acme/maker/pan/Image/win_29",
-                Some("https://repolex.ai/acme/maker/pan/Image/lose_29"),
+                "https://subtexture.org/acme/maker/pan/Image/win_29",
+                Some("https://subtexture.org/acme/maker/pan/Image/lose_29"),
                 &by_idx,
             )
             .expect("attribution");
