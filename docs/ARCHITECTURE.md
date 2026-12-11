@@ -1,6 +1,6 @@
 # Punctum Architecture, Scoring Math & Research Grounding
 
-**Status:** Initial v0.1 architecture (`repolex-ai/punctum`)
+**Status:** Initial v0.1 architecture (`subtexture-org/punctum`)
 
 ---
 
