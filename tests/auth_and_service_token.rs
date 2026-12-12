@@ -432,6 +432,39 @@ async fn permissive_vs_enforced_auth_gates_and_stores_redaction() {
         .unwrap();
     assert_eq!(r.status(), StatusCode::FORBIDDEN);
 
+    // A percent-encoded spelling of a store's name reaches the handler
+    // decoded, while the gate sees it as written and finds no such store.
+    // The gate then judges the name as a private store nobody here owns, so
+    // no token opens it: not an outsider's, not a squadmate's who may read
+    // the plain spelling, and not a write.
+    let bob_tok_for_spelling = bob.plain_token();
+    for path in [
+        "/punctum/alpha/al%69ce/axes",
+        "/punctum/alph%61/alice/axes",
+        "/punctum/alpha/al%69ce/wins",
+        "/punctum/alpha/al%69ce/sparql?query=SELECT%20*%20WHERE%20%7B%20%3Fs%20%3Fp%20%3Fo%20%7D%20LIMIT%201",
+    ] {
+        for tok in [&mallory_tok, &bob_tok_for_spelling] {
+            let r = http
+                .get(format!("{base_url}{path}"))
+                .bearer_auth(tok)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::FORBIDDEN, "{path}");
+        }
+        let r = http.get(format!("{base_url}{path}")).send().await.unwrap();
+        assert_eq!(r.status(), StatusCode::UNAUTHORIZED, "{path}");
+    }
+    let r = http
+        .post(format!("{base_url}/punctum/alpha/al%69ce/trials"))
+        .bearer_auth(&mallory_tok)
+        .json(&trial_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::FORBIDDEN);
+
     // Squadmate bob gets 403 on private alpha/alice trials (/wins), 200 on squad-shared landscape (/axes),
     // and 0 leaked trials via /sparql (thanks to tessera::permitted_graphs scoping default + named graphs);
     // alice gets 200 reading shared alpha/bob and 403 writing alpha/bob.
