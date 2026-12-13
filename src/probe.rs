@@ -1,0 +1,1549 @@
+//! Generalizing multi-index preference probe & active 60/20/20 + MMR queue sampler.
+//!
+//! Architecture:
+//!   - **5-head bootstrap ensemble of L2-regularized additive linear probes**
+//!     (`u_h(x) = b_h + sum_m w_{h,m} dot x_m`) trained over any configured set
+//!     of Pan embedding indexes (`qwen3-vl-embedding-2b`, `dinov3-vith16plus-s512-clsmean`,
+//!     etc.), using unified **Solo Bernoulli + Duel/Trio/Quad Plackett-Luce** losses
+//!     with 21-day exponential temporal decay.
+//!   - **In-place Pan scoring:** `TrainedProbe::pan_index_heads_and_bias()` hands
+//!     the per-index weight vectors + biases to `pand` `POST /pan/{org}/{store}/score`,
+//!     which scores every non-rejected image in-place without concatenating matrices.
+//!   - **Active Queue (`sample_queue_from_shortlist`):** 60% `gray-zone`,
+//!     20% `confirm`, 20% `explore` — deduplicated via MMR (`gamma = 0.4`) with
+//!     a cosine distance floor (`> 0.04`) inside every multi-image slate.
+
+use crate::model::{
+    binary_entropy_normalized, plackett_luce_grad_wrt_utilities, sigmoid, temporal_sample_weight,
+    CandidateSlot, SamplingStrategy, TrialFormat, TrialOutcome, TrialRecord,
+};
+#[cfg(test)]
+use crate::model::ImageScore;
+use crate::vectors::PanIndexHeads;
+use chrono::{DateTime, FixedOffset};
+use rand::rngs::StdRng;
+use rand::seq::SliceRandom;
+use rand::{Rng, SeedableRng};
+use serde::Serialize;
+use std::collections::{HashMap, HashSet};
+
+const ENSEMBLE_HEADS: usize = 5;
+#[cfg(test)]
+const DEFAULT_L2_LAMBDA: f32 = 0.08;
+const TRAIN_EPOCHS: usize = 45;
+const TRAIN_LR: f32 = 0.25;
+const MMR_GAMMA: f64 = 0.4;
+const MIN_COSINE_DISTANCE: f32 = 0.04;
+/// Equalizes expected L2 block energy (`||z_m||_2 ~ BLOCK_NORM_SCALE`) across
+/// unit-norm L2 embeddings (`qwen3-vl`, `dinov3`) and standardized `raw` feature
+/// channels (`1 / sqrt(dim)`), preventing high-dimensional raw channels from
+/// drowning out scene and composition during gradient descent.
+pub const PROBE_SCALING_VERSION: &str = "unit-block-v2";
+const BLOCK_NORM_SCALE: f32 = 4.0;
+const CV_FOLDS: usize = 5;
+
+#[derive(Clone, Debug, Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct QueueSlate {
+    pub sampling_strategy: SamplingStrategy,
+    pub candidates: Vec<CandidateSlot>,
+}
+
+#[derive(Clone, Debug, Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct QueueResponse {
+    pub slates: Vec<QueueSlate>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ProbeIndexSpec {
+    pub index: String,
+    pub dim: usize,
+    pub l2_lambda: f32,
+    pub optional: bool,
+    pub raw: bool,
+}
+
+#[derive(Clone, Debug)]
+struct MultiIndexLinearHead {
+    /// Parallel to `TrainedProbe::index_specs`: one weight vector per active index
+    /// (with per-feature standardization scale already folded in for `raw` indexes).
+    weights_by_index: Vec<Vec<f32>>,
+    /// Parallel to `TrainedProbe::index_specs`: `Some(pb)` for `optional` indexes
+    /// (with raw standardization offset folded in), `None` for required indexes.
+    present_bias_by_index: Vec<Option<f32>>,
+    /// Empirical mean raw logit (`dot(w_m, x_m) + pb_m`) across training images where
+    /// index `m` is present, so single-image per-channel attribution is centered at zero.
+    baseline_logit_by_index: Vec<f32>,
+    bias: f32,
+}
+
+#[derive(Clone, Debug, Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ChannelBreakdown {
+    pub channel: String,
+    pub index: String,
+    pub present: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub compare_present: Option<bool>,
+    /// Mean logit contribution relative to the training-set average for this channel.
+    pub centered_logit: f64,
+    /// Exact uncentered additive term (`dot(w_m, x_m) + present_bias_m`).
+    pub raw_logit: f64,
+    /// Standard deviation of this channel's logit across the 5 bootstrap heads.
+    pub head_std: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub compare_centered_logit: Option<f64>,
+    /// Winner-minus-loser logit contribution on this channel (`compare` provided).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub delta_logit: Option<f64>,
+    /// Share of positive channel lift (`[0, 1]`) carried by this channel.
+    pub positive_share: f64,
+}
+
+#[derive(Clone, Debug, Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ImageAttribution {
+    pub axis: String,
+    pub image_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub compare_image_id: Option<String>,
+    pub mean_score: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub compare_mean_score: Option<f64>,
+    pub mean_logit: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub compare_mean_logit: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub delta_logit: Option<f64>,
+    pub base_bias: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dominant_channel: Option<String>,
+    pub channels: Vec<ChannelBreakdown>,
+}
+
+pub fn channel_slug_for_index(index: &str) -> String {
+    match index {
+        "qwen3-vl-embedding-2b" => "scene".into(),
+        "dinov3-vith16plus-s512-clsmean" => "composition".into(),
+        "color-light-craft-v1" => "light-color".into(),
+        "pose-depth-geo-v1" => "pose-framing".into(),
+        "buffalo-l-primary-v1" => "identity".into(),
+        "face-affect-v1" => "expression".into(),
+        other => other.into(),
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct TrainedProbe {
+    /// Ordered active index specs participating in this probe.
+    index_specs: Vec<ProbeIndexSpec>,
+    heads: Vec<MultiIndexLinearHead>,
+    scaling_version: String,
+    cv_accuracy: Option<f64>,
+    cv_pairs: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct ShortlistCandidate {
+    pub image_iri: String,
+    pub mean: f64,
+    pub std: f64,
+    pub percentile: f64,
+    pub uncertainty: f64,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Shortlist {
+    pub top: Vec<ShortlistCandidate>,
+    pub gray_zone: Vec<ShortlistCandidate>,
+    pub random: Vec<ShortlistCandidate>,
+    pub vectors: HashMap<String, Vec<f32>>,
+}
+
+pub fn uncertainty_from_mean_std(mean: f64, std: f64) -> f64 {
+    let entropy = binary_entropy_normalized(mean);
+    (0.65 * entropy + 0.35 * (std * 4.0).clamp(0.0, 1.0)).clamp(0.0, 1.0)
+}
+
+enum MultiTrainingExample {
+    Solo {
+        /// Parallel to `active_specs`: `Some(vec)` when present, `None` when an optional index is absent.
+        vecs: Vec<Option<Vec<f32>>>,
+        liked: bool,
+        weight: f32,
+    },
+    Slate {
+        /// `candidates[c][m]` = `Some(vec)` when present, `None` when an optional index is absent.
+        candidates: Vec<Vec<Option<Vec<f32>>>>,
+        winner_idx: usize,
+        weight: f32,
+    },
+}
+
+const MIN_OPTIONAL_TRAINING_VECTORS: usize = 5;
+
+impl TrainedProbe {
+    pub fn index_names(&self) -> Vec<String> {
+        self.index_specs.iter().map(|s| s.index.clone()).collect()
+    }
+
+    pub fn index_specs(&self) -> &[ProbeIndexSpec] {
+        &self.index_specs
+    }
+
+    pub fn scaling_version(&self) -> &str {
+        &self.scaling_version
+    }
+
+    pub fn cv_accuracy(&self) -> Option<f64> {
+        self.cv_accuracy
+    }
+
+    pub fn cv_pairs(&self) -> usize {
+        self.cv_pairs
+    }
+
+    /// Build the exact `indexes: [{ index, heads, optional?, present_bias? }]` + `bias`
+    /// payload for `pand` `POST /score`.
+    pub fn pan_index_heads_and_bias(&self) -> (Vec<PanIndexHeads>, Vec<f32>) {
+        let mut indexes = Vec::with_capacity(self.index_specs.len());
+        for (m, spec) in self.index_specs.iter().enumerate() {
+            let heads = self
+                .heads
+                .iter()
+                .map(|h| h.weights_by_index[m].clone())
+                .collect();
+            let present_bias = if spec.optional {
+                Some(
+                    self.heads
+                        .iter()
+                        .map(|h| h.present_bias_by_index[m].unwrap_or(0.0))
+                        .collect(),
+                )
+            } else {
+                None
+            };
+            indexes.push(PanIndexHeads {
+                index: spec.index.clone(),
+                heads,
+                optional: spec.optional,
+                present_bias,
+            });
+        }
+        let bias = self.heads.iter().map(|h| h.bias).collect();
+        (indexes, bias)
+    }
+
+    /// Fit a 5-head additive multi-index bootstrap ensemble from `trials`.
+    /// Supports both required (`optional == false`) and sparse (`optional == true`)
+    /// indexes, as well as `raw == true` feature vectors (standardized per dimension
+    /// during fitting and folded back into exported weights + bias for `pand`).
+    /// Returns `None` if fewer than 3 usable examples have vectors in every required index.
+    pub fn fit_multi_index(
+        specs: &[ProbeIndexSpec],
+        vectors_by_index: &HashMap<String, HashMap<String, Vec<f32>>>,
+        trials: &[TrialRecord],
+        now: DateTime<FixedOffset>,
+    ) -> Option<Self> {
+        if specs.is_empty()
+            || specs.iter().any(|s| s.dim == 0)
+            || !specs.iter().any(|s| !s.optional)
+        {
+            return None;
+        }
+
+        // Collect unique image IRIs appearing in usable trials to compute
+        // per-feature standardization stats and drop under-populated optional indexes.
+        let mut trial_iris: HashSet<&str> = HashSet::new();
+        for t in trials {
+            if t.is_afk {
+                continue;
+            }
+            for c in &t.candidates {
+                trial_iris.insert(c.image_id.as_str());
+            }
+        }
+
+        // Keep all required indexes; keep optional indexes only if enough judged
+        // images actually have vectors in them to estimate stable weights/stats.
+        let mut active_specs: Vec<ProbeIndexSpec> = Vec::with_capacity(specs.len());
+        for spec in specs {
+            if !spec.optional {
+                active_specs.push(spec.clone());
+                continue;
+            }
+            let present_count = vectors_by_index
+                .get(&spec.index)
+                .map(|m| {
+                    trial_iris
+                        .iter()
+                        .filter(|&&iri| m.get(iri).is_some_and(|v| v.len() == spec.dim))
+                        .count()
+                })
+                .unwrap_or(0);
+            if present_count >= MIN_OPTIONAL_TRAINING_VECTORS {
+                active_specs.push(spec.clone());
+            }
+        }
+
+        // Compute per-dimension (mean, inv_std) for each `raw` index across training images.
+        let mut norm_stats: Vec<Option<(Vec<f32>, Vec<f32>)>> = Vec::with_capacity(active_specs.len());
+        for spec in &active_specs {
+            if !spec.raw {
+                norm_stats.push(None);
+                continue;
+            }
+            let mut mean = vec![0.0_f64; spec.dim];
+            let mut m2 = vec![0.0_f64; spec.dim];
+            let mut count = 0_usize;
+            if let Some(map) = vectors_by_index.get(&spec.index) {
+                for &iri in &trial_iris {
+                    if let Some(v) = map.get(iri) {
+                        if v.len() == spec.dim {
+                            count += 1;
+                            let n = count as f64;
+                            for j in 0..spec.dim {
+                                let x = v[j] as f64;
+                                let delta = x - mean[j];
+                                mean[j] += delta / n;
+                                m2[j] += delta * (x - mean[j]);
+                            }
+                        }
+                    }
+                }
+            }
+            let mean_f32: Vec<f32> = mean.iter().map(|&m| m as f32).collect();
+            let block_factor = BLOCK_NORM_SCALE / (spec.dim.max(1) as f32).sqrt();
+            let inv_std_f32: Vec<f32> = if count >= 2 {
+                m2.iter()
+                    .map(|&s| {
+                        let std = (s / (count as f64)).sqrt();
+                        if std > 1e-6 {
+                            ((1.0 / std) as f32) * block_factor
+                        } else {
+                            0.0_f32
+                        }
+                    })
+                    .collect()
+            } else {
+                vec![0.0_f32; spec.dim]
+            };
+            norm_stats.push(Some((mean_f32, inv_std_f32)));
+        }
+
+        let gather_image = |iri: &str| -> Option<Vec<Option<Vec<f32>>>> {
+            let mut out = Vec::with_capacity(active_specs.len());
+            for (m, spec) in active_specs.iter().enumerate() {
+                let maybe_v = vectors_by_index
+                    .get(&spec.index)
+                    .and_then(|map| map.get(iri))
+                    .filter(|v| v.len() == spec.dim);
+                match maybe_v {
+                    Some(v) => {
+                        if let Some((ref mean, ref inv_std)) = norm_stats[m] {
+                            let mut z = Vec::with_capacity(spec.dim);
+                            for j in 0..spec.dim {
+                                z.push((v[j] - mean[j]) * inv_std[j]);
+                            }
+                            out.push(Some(z));
+                        } else {
+                            out.push(Some(v.iter().map(|&x| x * BLOCK_NORM_SCALE).collect()));
+                        }
+                    }
+                    None => {
+                        if spec.optional {
+                            out.push(None);
+                        } else {
+                            return None;
+                        }
+                    }
+                }
+            }
+            Some(out)
+        };
+
+        let mut examples: Vec<MultiTrainingExample> = Vec::new();
+
+        for t in trials {
+            if t.is_afk {
+                continue;
+            }
+            let age_days = (now - t.created_date).num_seconds().max(0) as f64 / 86_400.0;
+            let weight = temporal_sample_weight(age_days, None, 21.0, 7.0, 0.5) as f32;
+            if weight < 1e-4 {
+                continue;
+            }
+            match (t.trial_format, t.trial_outcome) {
+                (TrialFormat::Solo, TrialOutcome::Liked | TrialOutcome::Disliked) => {
+                    if let Some(c) = t.candidates.first() {
+                        if let Some(vecs) = gather_image(&c.image_id) {
+                            examples.push(MultiTrainingExample::Solo {
+                                vecs,
+                                liked: t.trial_outcome == TrialOutcome::Liked,
+                                weight,
+                            });
+                        }
+                    }
+                }
+                (TrialFormat::Duel | TrialFormat::Trio | TrialFormat::Quad, TrialOutcome::Selected) => {
+                    if let Some(win_iri) = &t.winner_id {
+                        let mut cands = Vec::with_capacity(t.candidates.len());
+                        let mut win_idx = None;
+                        for c in &t.candidates {
+                            if let Some(vecs) = gather_image(&c.image_id) {
+                                if &c.image_id == win_iri {
+                                    win_idx = Some(cands.len());
+                                }
+                                cands.push(vecs);
+                            }
+                        }
+                        if let Some(wi) = win_idx {
+                            if cands.len() >= 2 {
+                                examples.push(MultiTrainingExample::Slate {
+                                    candidates: cands,
+                                    winner_idx: wi,
+                                    weight,
+                                });
+                            }
+                        }
+                    }
+                }
+                (TrialFormat::Duel | TrialFormat::Trio | TrialFormat::Quad, TrialOutcome::None) => {
+                    for c in &t.candidates {
+                        if let Some(vecs) = gather_image(&c.image_id) {
+                            examples.push(MultiTrainingExample::Solo {
+                                vecs,
+                                liked: false,
+                                weight: weight * 0.5,
+                            });
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if examples.len() < 3 {
+            return None;
+        }
+
+        let mut rng = StdRng::seed_from_u64(0x5055_4E43_5455_4D01 ^ (examples.len() as u64));
+        let mut heads = Vec::with_capacity(ENSEMBLE_HEADS);
+
+        for head_idx in 0..ENSEMBLE_HEADS {
+            let mut mult = vec![0.0_f32; examples.len()];
+            if head_idx == 0 {
+                mult.fill(1.0);
+            } else {
+                for _ in 0..examples.len() {
+                    let pick = rng.gen_range(0..examples.len());
+                    mult[pick] += 1.0;
+                }
+            }
+            let mut head = fit_single_multi_head(&active_specs, &examples, &mult);
+            // Fold block-energy scaling (`(x - mean) * inv_std` for `raw` channels,
+            // `BLOCK_NORM_SCALE` for unit-norm L2 channels) directly into exported
+            // weights and biases so `pand` scores unscaled vectors identically.
+            for (m, spec) in active_specs.iter().enumerate() {
+                if let Some((ref mean, ref inv_std)) = norm_stats[m] {
+                    let mut offset = 0.0_f64;
+                    for j in 0..spec.dim {
+                        let scaled_w = head.weights_by_index[m][j] * inv_std[j];
+                        head.weights_by_index[m][j] = scaled_w;
+                        offset -= (scaled_w as f64) * (mean[j] as f64);
+                    }
+                    if spec.optional {
+                        let pb = head.present_bias_by_index[m].unwrap_or(0.0);
+                        head.present_bias_by_index[m] = Some(pb + offset as f32);
+                    } else {
+                        head.bias += offset as f32;
+                    }
+                } else {
+                    for w_j in &mut head.weights_by_index[m] {
+                        *w_j *= BLOCK_NORM_SCALE;
+                    }
+                }
+                // Record empirical mean raw logit across all training images (0.0 when optional index absent).
+                let mut sum_raw = 0.0_f64;
+                if let Some(map) = vectors_by_index.get(&spec.index) {
+                    let pb_m = head.present_bias_by_index[m].unwrap_or(0.0);
+                    for &iri in &trial_iris {
+                        if let Some(v) = map.get(iri) {
+                            if v.len() == spec.dim {
+                                sum_raw += (dot(&head.weights_by_index[m], v) + pb_m) as f64;
+                            }
+                        }
+                    }
+                }
+                head.baseline_logit_by_index[m] = if !trial_iris.is_empty() {
+                    (sum_raw / (trial_iris.len() as f64)) as f32
+                } else {
+                    0.0
+                };
+            }
+            heads.push(head);
+        }
+
+        let (cv_accuracy, cv_pairs) = compute_5fold_cv_accuracy(&active_specs, &examples);
+
+        Some(Self {
+            index_specs: active_specs,
+            heads,
+            scaling_version: PROBE_SCALING_VERSION.to_string(),
+            cv_accuracy,
+            cv_pairs,
+        })
+    }
+
+    #[cfg(test)]
+    pub fn fit_from_vectors(
+        index_name: &str,
+        dim: usize,
+        vectors: &HashMap<String, Vec<f32>>,
+        trials: &[TrialRecord],
+        now: DateTime<FixedOffset>,
+    ) -> Option<Self> {
+        let mut map = HashMap::new();
+        map.insert(index_name.to_string(), vectors.clone());
+        Self::fit_multi_index(
+            &[ProbeIndexSpec {
+                index: index_name.to_string(),
+                dim,
+                l2_lambda: DEFAULT_L2_LAMBDA,
+                optional: false,
+                raw: false,
+            }],
+            &map,
+            trials,
+            now,
+        )
+    }
+
+    #[cfg(test)]
+    pub fn score_multi_vectors(
+        &self,
+        vectors_by_index: &HashMap<String, HashMap<String, Vec<f32>>>,
+        iris: &[String],
+    ) -> HashMap<String, ImageScore> {
+        let h_count = self.heads.len().max(1) as f64;
+        let mut out = HashMap::with_capacity(iris.len());
+        for iri in iris {
+            let mut per_idx: Vec<Option<&Vec<f32>>> = Vec::with_capacity(self.index_specs.len());
+            let mut ok = true;
+            for spec in &self.index_specs {
+                if let Some(v) = vectors_by_index.get(&spec.index).and_then(|m| m.get(iri)) {
+                    per_idx.push(Some(v));
+                } else if spec.optional {
+                    per_idx.push(None);
+                } else {
+                    ok = false;
+                    break;
+                }
+            }
+            if !ok {
+                continue;
+            }
+            let probs: Vec<f64> = self
+                .heads
+                .iter()
+                .map(|h| {
+                    let mut u = h.bias;
+                    for (m, maybe_v) in per_idx.iter().enumerate() {
+                        if let Some(v) = maybe_v {
+                            u += dot(&h.weights_by_index[m], v);
+                            if let Some(pb) = h.present_bias_by_index[m] {
+                                u += pb;
+                            }
+                        }
+                    }
+                    sigmoid(u as f64)
+                })
+                .collect();
+            let mean_p = probs.iter().sum::<f64>() / h_count;
+            let var_p = probs.iter().map(|p| (p - mean_p).powi(2)).sum::<f64>() / h_count;
+            let std_p = var_p.sqrt();
+            out.insert(
+                iri.clone(),
+                ImageScore {
+                    global_score: mean_p,
+                    store_percentile: mean_p,
+                    uncertainty: uncertainty_from_mean_std(mean_p, std_p),
+                },
+            );
+        }
+        out
+    }
+    /// Decompose one image (or a winner-vs-loser pair) into exact additive per-channel
+    /// log-odds across all active indexes in this probe.
+    pub fn attribute_pair(
+        &self,
+        axis: &str,
+        image_id: &str,
+        compare_id: Option<&str>,
+        vectors_by_index: &HashMap<String, HashMap<String, Vec<f32>>>,
+    ) -> Option<ImageAttribution> {
+        let gather = |iri: &str| -> Option<Vec<Option<&Vec<f32>>>> {
+            let mut out = Vec::with_capacity(self.index_specs.len());
+            for spec in &self.index_specs {
+                match vectors_by_index
+                    .get(&spec.index)
+                    .and_then(|m| m.get(iri))
+                    .filter(|v| v.len() == spec.dim)
+                {
+                    Some(v) => out.push(Some(v)),
+                    None if spec.optional => out.push(None),
+                    None => return None,
+                }
+            }
+            Some(out)
+        };
+
+        let img_vecs = gather(image_id)?;
+        let cmp_vecs = match compare_id {
+            Some(cid) => Some(gather(cid)?),
+            None => None,
+        };
+
+        let h_len = self.heads.len().max(1);
+        let h_f = h_len as f64;
+        let m_len = self.index_specs.len();
+
+        let eval_heads = |vecs: &[Option<&Vec<f32>>]| -> (f64, f64, Vec<Vec<f64>>, Vec<Vec<f64>>) {
+            let mut raw_by_m = vec![Vec::with_capacity(h_len); m_len];
+            let mut cen_by_m = vec![Vec::with_capacity(h_len); m_len];
+            let mut tot_logits = Vec::with_capacity(h_len);
+            let mut tot_probs = Vec::with_capacity(h_len);
+
+            for h in &self.heads {
+                let mut u = h.bias as f64;
+                for (m, maybe_v) in vecs.iter().enumerate() {
+                    let raw = match maybe_v {
+                        Some(v) => {
+                            let mut term = dot(&h.weights_by_index[m], v) as f64;
+                            if let Some(pb) = h.present_bias_by_index[m] {
+                                term += pb as f64;
+                            }
+                            term
+                        }
+                        None => 0.0,
+                    };
+                    let cen = if maybe_v.is_some() {
+                        raw - (h.baseline_logit_by_index[m] as f64)
+                    } else {
+                        -(h.baseline_logit_by_index[m] as f64)
+                    };
+                    raw_by_m[m].push(raw);
+                    cen_by_m[m].push(cen);
+                    u += raw;
+                }
+                tot_logits.push(u);
+                tot_probs.push(sigmoid(u));
+            }
+            let mean_u = tot_logits.iter().sum::<f64>() / h_f;
+            let mean_p = tot_probs.iter().sum::<f64>() / h_f;
+            (mean_p, mean_u, raw_by_m, cen_by_m)
+        };
+
+        let (mean_score, mean_logit, raw_a, cen_a) = eval_heads(&img_vecs);
+        let cmp_eval = cmp_vecs.as_ref().map(|cv| eval_heads(cv));
+        let base_bias = self.heads.iter().map(|h| h.bias as f64).sum::<f64>() / h_f;
+
+        let mut raw_means = Vec::with_capacity(m_len);
+        let mut cen_means = Vec::with_capacity(m_len);
+        let mut head_stds = Vec::with_capacity(m_len);
+        let mut cmp_cen_means = Vec::with_capacity(m_len);
+        let mut deltas = Vec::with_capacity(m_len);
+
+        for m in 0..m_len {
+            let rm = raw_a[m].iter().sum::<f64>() / h_f;
+            let cm = cen_a[m].iter().sum::<f64>() / h_f;
+            let var = raw_a[m].iter().map(|x| (x - rm).powi(2)).sum::<f64>() / h_f;
+            raw_means.push(rm);
+            cen_means.push(cm);
+            head_stds.push(var.sqrt());
+
+            if let Some((_, _, ref raw_b, ref cen_b)) = cmp_eval {
+                let rmb = raw_b[m].iter().sum::<f64>() / h_f;
+                let cmb = cen_b[m].iter().sum::<f64>() / h_f;
+                cmp_cen_means.push(Some(cmb));
+                deltas.push(Some(rm - rmb));
+            } else {
+                cmp_cen_means.push(None);
+                deltas.push(None);
+            }
+        }
+
+        let pos_denom: f64 = if cmp_eval.is_some() {
+            deltas
+                .iter()
+                .filter_map(|d| *d)
+                .map(|d| d.max(0.0))
+                .sum::<f64>()
+        } else {
+            cen_means.iter().map(|c| c.max(0.0)).sum::<f64>()
+        };
+
+        let mut channels = Vec::with_capacity(m_len);
+        let mut best_driver: Option<(f64, String)> = None;
+
+        for (m, spec) in self.index_specs.iter().enumerate() {
+            let slug = channel_slug_for_index(&spec.index);
+            let driver_val = deltas[m].unwrap_or(cen_means[m]);
+            let pos_share = if pos_denom > 1e-9 {
+                driver_val.max(0.0) / pos_denom
+            } else {
+                0.0
+            };
+            if best_driver.as_ref().is_none_or(|(b, _)| driver_val > *b) {
+                best_driver = Some((driver_val, slug.clone()));
+            }
+            channels.push(ChannelBreakdown {
+                channel: slug,
+                index: spec.index.clone(),
+                present: img_vecs[m].is_some(),
+                compare_present: cmp_vecs.as_ref().map(|cv| cv[m].is_some()),
+                centered_logit: (cen_means[m] * 10000.0).round() / 10000.0,
+                raw_logit: (raw_means[m] * 10000.0).round() / 10000.0,
+                head_std: (head_stds[m] * 10000.0).round() / 10000.0,
+                compare_centered_logit: cmp_cen_means[m].map(|v| (v * 10000.0).round() / 10000.0),
+                delta_logit: deltas[m].map(|v| (v * 10000.0).round() / 10000.0),
+                positive_share: (pos_share * 10000.0).round() / 10000.0,
+            });
+        }
+
+        let (compare_mean_score, compare_mean_logit, delta_logit) = match cmp_eval {
+            Some((cp, cu, _, _)) => (
+                Some((cp * 10000.0).round() / 10000.0),
+                Some((cu * 10000.0).round() / 10000.0),
+                Some(((mean_logit - cu) * 10000.0).round() / 10000.0),
+            ),
+            None => (None, None, None),
+        };
+
+        Some(ImageAttribution {
+            axis: axis.to_string(),
+            image_id: image_id.to_string(),
+            compare_image_id: compare_id.map(String::from),
+            mean_score: (mean_score * 10000.0).round() / 10000.0,
+            compare_mean_score,
+            mean_logit: (mean_logit * 10000.0).round() / 10000.0,
+            compare_mean_logit,
+            delta_logit,
+            base_bias: (base_bias * 10000.0).round() / 10000.0,
+            dominant_channel: best_driver.map(|(_, s)| s),
+            channels,
+        })
+    }
+}
+
+fn fit_single_multi_head(
+    specs: &[ProbeIndexSpec],
+    examples: &[MultiTrainingExample],
+    mult: &[f32],
+) -> MultiIndexLinearHead {
+    let n_idx = specs.len();
+    let mut w: Vec<Vec<f32>> = specs.iter().map(|s| vec![0.0_f32; s.dim]).collect();
+    let mut pb: Vec<f32> = vec![0.0_f32; n_idx];
+    let mut b = 0.0_f32;
+
+    let total_w: f32 = examples
+        .iter()
+        .zip(mult.iter())
+        .map(|(ex, &m)| {
+            let ew = match ex {
+                MultiTrainingExample::Solo { weight, .. }
+                | MultiTrainingExample::Slate { weight, .. } => *weight,
+            };
+            ew * m
+        })
+        .sum::<f32>()
+        .max(1.0);
+
+    let mut grad_w: Vec<Vec<f32>> = specs.iter().map(|s| vec![0.0_f32; s.dim]).collect();
+    let mut grad_pb: Vec<f32> = vec![0.0_f32; n_idx];
+
+    for epoch in 0..TRAIN_EPOCHS {
+        for gw in &mut grad_w {
+            gw.fill(0.0);
+        }
+        grad_pb.fill(0.0);
+        let mut grad_b = 0.0_f32;
+
+        for (ex, &m) in examples.iter().zip(mult.iter()) {
+            if m <= 0.0 {
+                continue;
+            }
+            match ex {
+                MultiTrainingExample::Solo { vecs, liked, weight } => {
+                    let mut u = b;
+                    for k in 0..n_idx {
+                        if let Some(ref v) = vecs[k] {
+                            u += dot(&w[k], v);
+                            if specs[k].optional {
+                                u += pb[k];
+                            }
+                        }
+                    }
+                    let p = sigmoid(u as f64) as f32;
+                    let y = if *liked { 1.0_f32 } else { 0.0_f32 };
+                    let coeff = (y - p) * (*weight) * m;
+                    for k in 0..n_idx {
+                        if let Some(ref v) = vecs[k] {
+                            for (gw, &x) in grad_w[k].iter_mut().zip(v.iter()) {
+                                *gw += coeff * x;
+                            }
+                            if specs[k].optional {
+                                grad_pb[k] += coeff;
+                            }
+                        }
+                    }
+                    grad_b += coeff;
+                }
+                MultiTrainingExample::Slate {
+                    candidates,
+                    winner_idx,
+                    weight,
+                } => {
+                    let utils: Vec<f64> = candidates
+                        .iter()
+                        .map(|c_vecs| {
+                            let mut u = b;
+                            for k in 0..n_idx {
+                                if let Some(ref v) = c_vecs[k] {
+                                    u += dot(&w[k], v);
+                                    if specs[k].optional {
+                                        u += pb[k];
+                                    }
+                                }
+                            }
+                            u as f64
+                        })
+                        .collect();
+                    let pl_grads = plackett_luce_grad_wrt_utilities(&utils, *winner_idx);
+                    for (c_vecs, g) in candidates.iter().zip(pl_grads.into_iter()) {
+                        let coeff = (g as f32) * (*weight) * m;
+                        for k in 0..n_idx {
+                            if let Some(ref v) = c_vecs[k] {
+                                for (gw, &x) in grad_w[k].iter_mut().zip(v.iter()) {
+                                    *gw += coeff * x;
+                                }
+                                if specs[k].optional {
+                                    grad_pb[k] += coeff;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let active_n = mult.iter().filter(|&&m| m > 0.0).count().max(1);
+        let size_factor = (250.0 / (active_n.max(25) as f32)).sqrt().clamp(1.0, 2.5);
+        let step = TRAIN_LR / (1.0 + 0.04 * epoch as f32);
+        for k in 0..n_idx {
+            let lambda = specs[k].l2_lambda * size_factor;
+            for i in 0..specs[k].dim {
+                let g = grad_w[k][i] / total_w - lambda * w[k][i];
+                w[k][i] += step * g;
+            }
+            if specs[k].optional {
+                let g_pb = grad_pb[k] / total_w - lambda * pb[k];
+                pb[k] += step * g_pb;
+            }
+        }
+        b += step * (grad_b / total_w);
+    }
+
+    let present_bias_by_index = specs
+        .iter()
+        .enumerate()
+        .map(|(k, s)| s.optional.then_some(pb[k]))
+        .collect();
+
+    MultiIndexLinearHead {
+        weights_by_index: w,
+        present_bias_by_index,
+        baseline_logit_by_index: vec![0.0_f32; n_idx],
+        bias: b,
+    }
+}
+
+/// Evaluate deterministic 5-fold cross-validated pairwise duel accuracy on held-out
+/// `Slate` trials so `/axes` and `/status` report an honest unseen reliability score.
+fn compute_5fold_cv_accuracy(
+    specs: &[ProbeIndexSpec],
+    examples: &[MultiTrainingExample],
+) -> (Option<f64>, usize) {
+    let slate_count = examples
+        .iter()
+        .filter(|ex| matches!(ex, MultiTrainingExample::Slate { .. }))
+        .count();
+    if slate_count < CV_FOLDS || examples.len() < CV_FOLDS {
+        return (None, 0);
+    }
+
+    let n = examples.len();
+    let mut order: Vec<usize> = (0..n).collect();
+    let mut rng = StdRng::seed_from_u64(0x5055_4E43_5F43_5601 ^ (n as u64));
+    order.shuffle(&mut rng);
+    let mut fold_of = vec![0_usize; n];
+    for (rank, &idx) in order.iter().enumerate() {
+        fold_of[idx] = rank % CV_FOLDS;
+    }
+
+    let mut correct = 0.0_f64;
+    let mut total_pairs = 0_usize;
+    let n_idx = specs.len();
+
+    for fold in 0..CV_FOLDS {
+        let mult: Vec<f32> = fold_of
+            .iter()
+            .map(|&f| if f == fold { 0.0_f32 } else { 1.0_f32 })
+            .collect();
+        if !mult.iter().any(|&m| m > 0.0) {
+            continue;
+        }
+        let head = fit_single_multi_head(specs, examples, &mult);
+        for (i, ex) in examples.iter().enumerate() {
+            if fold_of[i] != fold {
+                continue;
+            }
+            if let MultiTrainingExample::Slate {
+                candidates,
+                winner_idx,
+                ..
+            } = ex
+            {
+                let eval_cand = |c_vecs: &[Option<Vec<f32>>]| -> f32 {
+                    let mut u = head.bias;
+                    for k in 0..n_idx {
+                        if let Some(ref v) = c_vecs[k] {
+                            u += dot(&head.weights_by_index[k], v);
+                            if let Some(pb) = head.present_bias_by_index[k] {
+                                u += pb;
+                            }
+                        }
+                    }
+                    u
+                };
+                let win_u = eval_cand(&candidates[*winner_idx]);
+                for (c_idx, c_vecs) in candidates.iter().enumerate() {
+                    if c_idx == *winner_idx {
+                        continue;
+                    }
+                    let lose_u = eval_cand(c_vecs);
+                    total_pairs += 1;
+                    if win_u > lose_u {
+                        correct += 1.0;
+                    } else if (win_u - lose_u).abs() <= 1e-7 {
+                        correct += 0.5;
+                    }
+                }
+            }
+        }
+    }
+
+    if total_pairs == 0 {
+        (None, 0)
+    } else {
+        let acc = ((correct / (total_pairs as f64)) * 10000.0).round() / 10000.0;
+        (Some(acc), total_pairs)
+    }
+}
+
+/// Assemble `limit` active-learning slates (`solo`, `duel`, `trio`, or `quad`)
+/// from a Pan-scored `Shortlist`:
+///   - Warm-start (`!has_model`): balanced `"explore"` slates from `random`.
+///   - Trained (`has_model`): 60% `gray-zone`, 20% `confirm` (`top`), 20% `explore` (`random`),
+///     deduplicated via MMR (`gamma = 0.4`) with cosine distance floor (`> 0.04`)
+///     inside every multi-image slate.
+pub fn sample_queue_from_shortlist(
+    shortlist: &Shortlist,
+    judged_iris: &HashSet<String>,
+    format: TrialFormat,
+    limit: usize,
+    has_model: bool,
+) -> Vec<QueueSlate> {
+    let k = format.expected_candidates();
+    let limit = limit.clamp(1, 100);
+
+    let mut items: Vec<ShortlistCandidate> = Vec::new();
+    let mut iri_to_idx: HashMap<String, usize> = HashMap::new();
+    let mut push_item = |c: &ShortlistCandidate| -> usize {
+        if let Some(&idx) = iri_to_idx.get(&c.image_iri) {
+            return idx;
+        }
+        let idx = items.len();
+        iri_to_idx.insert(c.image_iri.clone(), idx);
+        items.push(c.clone());
+        idx
+    };
+
+    let mut gray_pool: Vec<(usize, f64)> = Vec::new();
+    for c in &shortlist.gray_zone {
+        let idx = push_item(c);
+        if !judged_iris.contains(&c.image_iri) {
+            gray_pool.push((idx, c.uncertainty));
+        }
+    }
+
+    let mut confirm_pool: Vec<(usize, f64)> = Vec::new();
+    for c in &shortlist.top {
+        let idx = push_item(c);
+        if !judged_iris.contains(&c.image_iri) {
+            confirm_pool.push((idx, c.mean));
+        }
+    }
+
+    let mut explore_pool: Vec<usize> = Vec::new();
+    for c in &shortlist.random {
+        let idx = push_item(c);
+        if !judged_iris.contains(&c.image_iri) {
+            explore_pool.push(idx);
+        }
+    }
+
+    if items.len() < k {
+        return Vec::new();
+    }
+
+    if explore_pool.len() < k {
+        explore_pool = (0..items.len()).collect();
+    }
+
+    let mut rng = rand::thread_rng();
+    gray_pool.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    confirm_pool.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    explore_pool.shuffle(&mut rng);
+
+    let n_gray = if has_model { (limit * 60 + 50) / 100 } else { 0 };
+    let n_confirm = if has_model { (limit * 20 + 50) / 100 } else { 0 };
+    let n_explore = limit.saturating_sub(n_gray + n_confirm);
+
+    let mut used_in_batch: HashSet<usize> = HashSet::new();
+    let mut selected_anchor_vecs: Vec<Vec<f32>> = Vec::new();
+    let mut slates = Vec::with_capacity(limit);
+
+    let build_slate = |strategy: SamplingStrategy,
+                           primary_candidates: &[(usize, f64)],
+                           fallback: &[usize],
+                           used: &mut HashSet<usize>,
+                           anchors: &mut Vec<Vec<f32>>,
+                           rng: &mut rand::rngs::ThreadRng|
+     -> Option<QueueSlate> {
+        let mut chosen_idxs: Vec<usize> = Vec::with_capacity(k);
+        let mut chosen_vecs: Vec<Vec<f32>> = Vec::with_capacity(k);
+
+        let mut best_anchor: Option<(usize, Option<Vec<f32>>, f64)> = None;
+        for &(idx, base_score) in primary_candidates.iter().take(64) {
+            if used.contains(&idx) {
+                continue;
+            }
+            if let Some(v) = shortlist.vectors.get(&items[idx].image_iri) {
+                let max_sim = anchors
+                    .iter()
+                    .map(|a| dot(v, a) as f64)
+                    .fold(0.0_f64, f64::max);
+                let mmr = base_score - MMR_GAMMA * max_sim;
+                if best_anchor.as_ref().is_none_or(|b| mmr > b.2) {
+                    best_anchor = Some((idx, Some(v.clone()), mmr));
+                }
+            } else if best_anchor.as_ref().is_none_or(|b| base_score > b.2) {
+                best_anchor = Some((idx, None, base_score));
+            }
+        }
+
+        if let Some((idx, v_opt, _)) = best_anchor {
+            used.insert(idx);
+            chosen_idxs.push(idx);
+            if let Some(v) = v_opt {
+                chosen_vecs.push(v.clone());
+                anchors.push(v);
+            }
+        }
+
+        let candidate_iter = primary_candidates
+            .iter()
+            .map(|&(i, _)| i)
+            .chain(fallback.iter().copied());
+
+        for idx in candidate_iter {
+            if chosen_idxs.len() >= k {
+                break;
+            }
+            if used.contains(&idx) || chosen_idxs.contains(&idx) {
+                continue;
+            }
+            if let Some(v) = shortlist.vectors.get(&items[idx].image_iri) {
+                let too_close = chosen_vecs
+                    .iter()
+                    .any(|cv| (1.0 - dot(cv, v)) < MIN_COSINE_DISTANCE);
+                if too_close {
+                    continue;
+                }
+                chosen_vecs.push(v.clone());
+            }
+            used.insert(idx);
+            chosen_idxs.push(idx);
+        }
+
+        if chosen_idxs.len() < k {
+            for idx in 0..items.len() {
+                if chosen_idxs.len() >= k {
+                    break;
+                }
+                if chosen_idxs.contains(&idx) {
+                    continue;
+                }
+                used.insert(idx);
+                chosen_idxs.push(idx);
+            }
+        }
+        if chosen_idxs.len() < k {
+            return None;
+        }
+
+        chosen_idxs.shuffle(rng);
+        let candidates: Vec<CandidateSlot> = chosen_idxs
+            .into_iter()
+            .enumerate()
+            .map(|(slot_index, idx)| {
+                let it = &items[idx];
+                CandidateSlot {
+                    image_id: it.image_iri.clone(),
+                    slot_index,
+                    prior_score: Some(it.mean),
+                }
+            })
+            .collect();
+
+        Some(QueueSlate {
+            sampling_strategy: strategy,
+            candidates,
+        })
+    };
+
+    for _ in 0..n_gray {
+        if let Some(s) = build_slate(
+            SamplingStrategy::GrayZone,
+            &gray_pool,
+            &explore_pool,
+            &mut used_in_batch,
+            &mut selected_anchor_vecs,
+            &mut rng,
+        ) {
+            slates.push(s);
+        }
+    }
+    for _ in 0..n_confirm {
+        if let Some(s) = build_slate(
+            SamplingStrategy::Confirm,
+            &confirm_pool,
+            &explore_pool,
+            &mut used_in_batch,
+            &mut selected_anchor_vecs,
+            &mut rng,
+        ) {
+            slates.push(s);
+        }
+    }
+    let explore_ranked: Vec<(usize, f64)> = explore_pool.iter().map(|&i| (i, 0.5)).collect();
+    for _ in 0..n_explore {
+        if let Some(s) = build_slate(
+            SamplingStrategy::Explore,
+            &explore_ranked,
+            &explore_pool,
+            &mut used_in_batch,
+            &mut selected_anchor_vecs,
+            &mut rng,
+        ) {
+            slates.push(s);
+        }
+    }
+
+    slates.shuffle(&mut rng);
+    slates
+}
+
+fn dot(a: &[f32], b: &[f32]) -> f32 {
+    a.iter().zip(b.iter()).map(|(&x, &y)| x * y).sum()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::now;
+    use crate::vectors::l2_normalize_in_place;
+
+    #[test]
+    fn probe_generalizes_and_samples_quad_trio_solo_from_shortlist() {
+        let mut qwen_vecs: HashMap<String, Vec<f32>> = HashMap::new();
+        let mut dino_vecs: HashMap<String, Vec<f32>> = HashMap::new();
+        let mut all_iris = Vec::new();
+        let mut iris_a = Vec::new();
+        let mut iris_b = Vec::new();
+        for i in 0..10 {
+            let iri = format!("https://subtexture.org/acme/maker/pan/Image/a{i}");
+            let mut q = vec![1.0, 0.05 * i as f32, 0.0, 0.0];
+            l2_normalize_in_place(&mut q);
+            let mut d = vec![0.0, 1.0, 0.05 * i as f32, 0.0, 0.0, 0.0];
+            l2_normalize_in_place(&mut d);
+            qwen_vecs.insert(iri.clone(), q);
+            dino_vecs.insert(iri.clone(), d);
+            iris_a.push(iri.clone());
+            all_iris.push(iri);
+        }
+        for i in 0..10 {
+            let iri = format!("https://subtexture.org/acme/maker/pan/Image/b{i}");
+            let mut q = vec![0.0, 0.0, 1.0, 0.05 * i as f32];
+            l2_normalize_in_place(&mut q);
+            let mut d = vec![0.0, 0.0, 0.0, 1.0, 0.05 * i as f32, 0.0];
+            l2_normalize_in_place(&mut d);
+            qwen_vecs.insert(iri.clone(), q);
+            dino_vecs.insert(iri.clone(), d);
+            iris_b.push(iri.clone());
+            all_iris.push(iri);
+        }
+
+        let ts = now();
+        let mut trials = Vec::new();
+        for i in 0..5 {
+            trials.push(TrialRecord {
+                id: format!("t-like-{i}"),
+                axis_id: "punctum".into(),
+                run_id: None,
+                stimulus_id: None,
+                author: "alice".into(),
+                trial_format: TrialFormat::Solo,
+                trial_outcome: TrialOutcome::Liked,
+                candidates: vec![CandidateSlot {
+                    image_id: iris_a[i].clone(),
+                    slot_index: 0,
+                    prior_score: None,
+                }],
+                winner_id: None,
+                sampling_strategy: Some(SamplingStrategy::Explore),
+                decision_milliseconds: Some(800),
+                is_afk: false,
+                created_date: ts,
+            });
+            trials.push(TrialRecord {
+                id: format!("t-dislike-{i}"),
+                axis_id: "punctum".into(),
+                run_id: None,
+                stimulus_id: None,
+                author: "alice".into(),
+                trial_format: TrialFormat::Solo,
+                trial_outcome: TrialOutcome::Disliked,
+                candidates: vec![CandidateSlot {
+                    image_id: iris_b[i].clone(),
+                    slot_index: 0,
+                    prior_score: None,
+                }],
+                winner_id: None,
+                sampling_strategy: Some(SamplingStrategy::Explore),
+                decision_milliseconds: Some(800),
+                is_afk: false,
+                created_date: ts,
+            });
+        }
+
+        // Verify multi-index additive training (4-d qwen + 6-d dino).
+        let mut by_idx = HashMap::new();
+        by_idx.insert("qwen".to_string(), qwen_vecs.clone());
+        by_idx.insert("dino".to_string(), dino_vecs);
+        let specs = vec![
+            ProbeIndexSpec {
+                index: "qwen".to_string(),
+                dim: 4,
+                l2_lambda: DEFAULT_L2_LAMBDA,
+                optional: false,
+                raw: false,
+            },
+            ProbeIndexSpec {
+                index: "dino".to_string(),
+                dim: 6,
+                l2_lambda: DEFAULT_L2_LAMBDA,
+                optional: false,
+                raw: false,
+            },
+        ];
+        let probe = TrainedProbe::fit_multi_index(&specs, &by_idx, &trials, ts).expect("multi probe fits");
+        let (pan_heads, bias) = probe.pan_index_heads_and_bias();
+        assert_eq!(pan_heads.len(), 2);
+        assert_eq!(pan_heads[0].index, "qwen");
+        assert_eq!(pan_heads[0].heads.len(), ENSEMBLE_HEADS);
+        assert_eq!(pan_heads[1].index, "dino");
+        assert_eq!(bias.len(), ENSEMBLE_HEADS);
+
+        let scores = probe.score_multi_vectors(&by_idx, &all_iris);
+        let score_unjudged_a = scores[&iris_a[8]].global_score;
+        let score_unjudged_b = scores[&iris_b[8]].global_score;
+        assert!(
+            score_unjudged_a > score_unjudged_b + 0.15,
+            "expected multi-index generalization: A={score_unjudged_a:.3} vs B={score_unjudged_b:.3}"
+        );
+
+        let mut shortlist = Shortlist {
+            vectors: qwen_vecs,
+            ..Default::default()
+        };
+        for (iri, sc) in &scores {
+            let cand = ShortlistCandidate {
+                image_iri: iri.clone(),
+                mean: sc.global_score,
+                std: 0.05,
+                percentile: sc.store_percentile,
+                uncertainty: sc.uncertainty,
+            };
+            shortlist.random.push(cand.clone());
+            if sc.global_score > 0.6 {
+                shortlist.top.push(cand);
+            } else {
+                shortlist.gray_zone.push(cand);
+            }
+        }
+
+        let judged: HashSet<String> = trials
+            .iter()
+            .map(|t| t.candidates[0].image_id.clone())
+            .collect();
+
+        let quads = sample_queue_from_shortlist(&shortlist, &judged, TrialFormat::Quad, 2, true);
+        assert_eq!(quads.len(), 2);
+        for q in &quads {
+            assert_eq!(q.candidates.len(), 4);
+        }
+
+        let trios = sample_queue_from_shortlist(&shortlist, &judged, TrialFormat::Trio, 2, true);
+        assert_eq!(trios.len(), 2);
+        for t in &trios {
+            assert_eq!(t.candidates.len(), 3);
+        }
+
+        let solos = sample_queue_from_shortlist(&shortlist, &HashSet::new(), TrialFormat::Solo, 5, true);
+        assert_eq!(solos.len(), 5);
+        for s in &solos {
+            assert_eq!(s.candidates.len(), 1);
+        }
+    }
+
+    #[test]
+    fn optional_raw_index_standardizes_and_learns_present_bias() {
+        let ts = now();
+        let mut qwen_vecs = HashMap::new();
+        let mut affect_vecs = HashMap::new();
+        let mut trials = Vec::new();
+        let mut all_iris = Vec::new();
+
+        // 8 images WITH optional raw affect (high feature[0] around +1000 -> liked),
+        // 8 images WITHOUT optional raw affect (neutral qwen -> disliked).
+        for i in 0..8 {
+            let iri_pos = format!("https://subtexture.org/acme/studio/pan/Image/face_{i}");
+            let iri_neg = format!("https://subtexture.org/acme/studio/pan/Image/noface_{i}");
+            qwen_vecs.insert(iri_pos.clone(), vec![1.0, 0.0, 0.0, 0.0]);
+            qwen_vecs.insert(iri_neg.clone(), vec![1.0, 0.0, 0.0, 0.0]);
+            // Large unnormalized scale (1000.0 + jitter) to prove raw standardization works.
+            affect_vecs.insert(iri_pos.clone(), vec![1000.0 + (i as f32) * 10.0, 50.0]);
+            all_iris.push(iri_pos.clone());
+            all_iris.push(iri_neg.clone());
+
+            if i < 6 {
+                trials.push(TrialRecord {
+                    id: format!("https://subtexture.org/acme/judge/punctum/Trial/p{i}"),
+                    run_id: Some("https://subtexture.org/acme/judge/punctum/Run/r1".into()),
+                    axis_id: "https://subtexture.org/acme/judge/punctum/Axis/punctum".into(),
+                    stimulus_id: None,
+                    trial_format: TrialFormat::Solo,
+                    trial_outcome: TrialOutcome::Liked,
+                    winner_id: None,
+                    sampling_strategy: Some(SamplingStrategy::Explore),
+                    decision_milliseconds: Some(400),
+                    is_afk: false,
+                    created_date: ts,
+                    author: "judge".into(),
+                    candidates: vec![CandidateSlot {
+                        slot_index: 0,
+                        image_id: iri_pos,
+                        prior_score: None,
+                    }],
+                });
+                trials.push(TrialRecord {
+                    id: format!("https://subtexture.org/acme/judge/punctum/Trial/n{i}"),
+                    run_id: Some("https://subtexture.org/acme/judge/punctum/Run/r1".into()),
+                    axis_id: "https://subtexture.org/acme/judge/punctum/Axis/punctum".into(),
+                    stimulus_id: None,
+                    trial_format: TrialFormat::Solo,
+                    trial_outcome: TrialOutcome::Disliked,
+                    winner_id: None,
+                    sampling_strategy: Some(SamplingStrategy::Explore),
+                    decision_milliseconds: Some(400),
+                    is_afk: false,
+                    created_date: ts,
+                    author: "judge".into(),
+                    candidates: vec![CandidateSlot {
+                        slot_index: 0,
+                        image_id: iri_neg,
+                        prior_score: None,
+                    }],
+                });
+            }
+        }
+
+        let mut by_idx = HashMap::new();
+        by_idx.insert("qwen".to_string(), qwen_vecs);
+        by_idx.insert("face-affect-v1".to_string(), affect_vecs);
+
+        let specs = vec![
+            ProbeIndexSpec {
+                index: "qwen".to_string(),
+                dim: 4,
+                l2_lambda: DEFAULT_L2_LAMBDA,
+                optional: false,
+                raw: false,
+            },
+            ProbeIndexSpec {
+                index: "face-affect-v1".to_string(),
+                dim: 2,
+                l2_lambda: 0.15,
+                optional: true,
+                raw: true,
+            },
+        ];
+
+        let probe = TrainedProbe::fit_multi_index(&specs, &by_idx, &trials, ts)
+            .expect("probe with optional raw index fits");
+        assert_eq!(probe.scaling_version(), PROBE_SCALING_VERSION);
+        let (pan_heads, bias) = probe.pan_index_heads_and_bias();
+        assert_eq!(pan_heads.len(), 2);
+        assert!(!pan_heads[0].optional);
+        assert!(pan_heads[0].present_bias.is_none());
+        assert!(pan_heads[1].optional);
+        assert_eq!(pan_heads[1].present_bias.as_ref().unwrap().len(), ENSEMBLE_HEADS);
+        assert_eq!(bias.len(), ENSEMBLE_HEADS);
+
+        // Held-out image with face_7 must score clearly above held-out noface_7.
+        let scores = probe.score_multi_vectors(&by_idx, &all_iris);
+        let s_face = scores["https://subtexture.org/acme/studio/pan/Image/face_7"].global_score;
+        let s_noface = scores["https://subtexture.org/acme/studio/pan/Image/noface_7"].global_score;
+        assert!(
+            s_face > s_noface + 0.08,
+            "expected optional present_bias separation: face={s_face:.3} vs noface={s_noface:.3}"
+        );
+
+        // Per-channel attribution on face_7 vs noface_7 must attribute 100% of delta to `expression`!
+        let attr = probe
+            .attribute_pair(
+                "punctum",
+                "https://subtexture.org/acme/studio/pan/Image/face_7",
+                Some("https://subtexture.org/acme/studio/pan/Image/noface_7"),
+                &by_idx,
+            )
+            .expect("attribution succeeds");
+        assert_eq!(attr.dominant_channel.as_deref(), Some("expression"));
+        let sum_raw: f64 = attr.base_bias + attr.channels.iter().map(|c| c.raw_logit).sum::<f64>();
+        assert!(
+            (sum_raw - attr.mean_logit).abs() < 1e-3,
+            "additive raw_logit sum {sum_raw} != mean_logit {}",
+            attr.mean_logit
+        );
+        assert_eq!(attr.channels[0].delta_logit, Some(0.0));
+        assert!(attr.channels[1].delta_logit.unwrap() > 0.25);
+        assert_eq!(attr.channels[1].positive_share, 1.0);
+    }
+
+    #[test]
+    fn high_dim_raw_noise_does_not_drown_unit_norm_scene_and_cv_reports_accuracy() {
+        let ts = now();
+        let scene_dim = 256;
+        let raw_noise_dim = 1024;
+        let mut rng = StdRng::seed_from_u64(4242);
+        let mut scene_vecs = HashMap::new();
+        let mut noise_vecs = HashMap::new();
+        let mut trials = Vec::new();
+
+        for i in 0..30 {
+            let win_iri = format!("https://subtexture.org/acme/maker/pan/Image/win_{i}");
+            let lose_iri = format!("https://subtexture.org/acme/maker/pan/Image/lose_{i}");
+
+            let mut sw: Vec<f32> = (0..scene_dim).map(|j| if j < 8 { 1.0 } else { rng.gen_range(-0.15..0.15) }).collect();
+            let mut sl: Vec<f32> = (0..scene_dim).map(|j| if j < 8 { -1.0 } else { rng.gen_range(-0.15..0.15) }).collect();
+            l2_normalize_in_place(&mut sw);
+            l2_normalize_in_place(&mut sl);
+            scene_vecs.insert(win_iri.clone(), sw);
+            scene_vecs.insert(lose_iri.clone(), sl);
+
+            let nw: Vec<f32> = (0..raw_noise_dim).map(|_| rng.gen_range(-50.0..50.0)).collect();
+            let nl: Vec<f32> = (0..raw_noise_dim).map(|_| rng.gen_range(-50.0..50.0)).collect();
+            noise_vecs.insert(win_iri.clone(), nw);
+            noise_vecs.insert(lose_iri.clone(), nl);
+
+            trials.push(TrialRecord {
+                id: format!("duel-{i}"),
+                axis_id: "punctum".into(),
+                run_id: None,
+                stimulus_id: None,
+                author: "judge".into(),
+                trial_format: TrialFormat::Duel,
+                trial_outcome: TrialOutcome::Selected,
+                candidates: vec![
+                    CandidateSlot {
+                        image_id: win_iri.clone(),
+                        slot_index: 0,
+                        prior_score: None,
+                    },
+                    CandidateSlot {
+                        image_id: lose_iri,
+                        slot_index: 1,
+                        prior_score: None,
+                    },
+                ],
+                winner_id: Some(win_iri),
+                sampling_strategy: Some(SamplingStrategy::GrayZone),
+                decision_milliseconds: Some(950),
+                is_afk: false,
+                created_date: ts,
+            });
+        }
+
+        let mut by_idx = HashMap::new();
+        by_idx.insert("qwen3-vl-embedding-2b".to_string(), scene_vecs);
+        by_idx.insert("face-affect-v1".to_string(), noise_vecs);
+        let specs = vec![
+            ProbeIndexSpec {
+                index: "qwen3-vl-embedding-2b".into(),
+                dim: scene_dim,
+                l2_lambda: 0.08,
+                optional: false,
+                raw: false,
+            },
+            ProbeIndexSpec {
+                index: "face-affect-v1".into(),
+                dim: raw_noise_dim,
+                l2_lambda: 0.20,
+                optional: true,
+                raw: true,
+            },
+        ];
+
+        let probe = TrainedProbe::fit_multi_index(&specs, &by_idx, &trials, ts).expect("probe fits");
+        assert_eq!(probe.scaling_version(), PROBE_SCALING_VERSION);
+        assert_eq!(probe.cv_pairs(), 30);
+        let cv = probe.cv_accuracy().expect("5-fold CV computed");
+        assert!(
+            cv >= 0.85,
+            "expected balanced probe to generalize cleanly despite 1024-d raw noise, got cv={cv}"
+        );
+
+        let attr = probe
+            .attribute_pair(
+                "punctum",
+                "https://subtexture.org/acme/maker/pan/Image/win_29",
+                Some("https://subtexture.org/acme/maker/pan/Image/lose_29"),
+                &by_idx,
+            )
+            .expect("attribution");
+        assert_eq!(attr.dominant_channel.as_deref(), Some("scene"));
+    }
+}
