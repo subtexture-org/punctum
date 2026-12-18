@@ -14,10 +14,10 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-pub const DEFAULT_PORT: u16 = 7406;
-pub const DEFAULT_SYRINX_PORT: u16 = 7405;
-pub const DEFAULT_PAN_PORT: u16 = 7401;
-pub const DEFAULT_IRIS_PORT: u16 = 1215;
+pub const DEFAULT_PORT: u16 = 7404;
+pub const DEFAULT_SYRINX_PORT: u16 = 7400;
+pub const DEFAULT_PAN_PORT: u16 = 7403;
+pub const DEFAULT_IRIS_PORT: u16 = 7406;
 
 pub const DEFAULT_PRIMARY_INDEX: &str = "qwen3-vl-embedding-2b";
 pub const DEFAULT_DINO_INDEX: &str = "dinov3-vith16plus-s512-clsmean";
@@ -335,10 +335,10 @@ mod tests {
 
         // 1. No files at all -> built-in defaults.
         let base = Config::load_for_paths(&paths, &CliOverrides::default()).unwrap();
-        assert_eq!(base.port, 7406);
-        assert_eq!(base.pan_url, "http://127.0.0.1:7401");
-        assert_eq!(base.iris_url, "http://127.0.0.1:1215");
-        assert_eq!(base.syrinx_url, "http://127.0.0.1:7405");
+        assert_eq!(base.port, 7404);
+        assert_eq!(base.pan_url, "http://127.0.0.1:7403");
+        assert_eq!(base.iris_url, "http://127.0.0.1:7406");
+        assert_eq!(base.syrinx_url, "http://127.0.0.1:7400");
 
         // 2. Global ~/.config/subtexture/config.toml [ports] sets punctum, pan, iris.
         std::fs::create_dir_all(paths.subtexture_config_dir()).unwrap();

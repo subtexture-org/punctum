@@ -1,7 +1,7 @@
-//! `punctumd` — the Punctum daemon (port `7406`).
+//! `punctumd` — the Punctum daemon (port `7404`).
 //! Discovers stores from Syrinx `GET /squad` unioned with `stores.toml` and Pan's
 //! store configuration, opens each store's `.punctum/_ignore/` Oxigraph + `.nq`
-//! ledger, connects to `pand` over HTTP, and serves `:7406`.
+//! ledger, connects to `pand` over HTTP, and serves `:7404`.
 
 use punctum::config::CliOverrides;
 use punctum::service_token::ServiceToken;

@@ -26,7 +26,7 @@ punctum/
     ├── store.rs             # Append-only .nq ledger (with Oxigraph rebuild) + live `SERVICE punctum:score`
     ├── http.rs              # Axum 0.8 + utoipa Swagger UI + tessera bearer auth + 2h rolling telemetry
     └── bin/
-        ├── punctumd.rs      # Always-on daemon (`127.0.0.1:7406`)
+        ├── punctumd.rs      # Always-on daemon (`127.0.0.1:7404`)
         └── punctum.rs       # CLI controller (`punctum start | stop | status`)
 ```
 
@@ -40,7 +40,7 @@ punctum/
 4. **Non-blocking forward advisor (`POST /punctum/{org}/{store}/advise`):** Strictly advisory and ignorable, with explicit **novelty protection** (`uncharted` prompts receive zero rewrite pressure so creative exploration never collapses).
 5. **Familiar vs. Substrate factorial experiments:** Frozen `Experiment -> Stimulus -> Run -> Trial` batteries replay identical slates across human operators, embodied familiars (`owl-on-opus`, `crow-on-opus`), and zero-context `bare-substrate` controls (`baseline-on-opus`).
 
-## HTTP Surface (`127.0.0.1:7406`)
+## HTTP Surface (`127.0.0.1:7404`)
 
 | Method & Route | Purpose |
 |---|---|
