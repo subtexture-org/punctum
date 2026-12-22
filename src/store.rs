@@ -1918,42 +1918,63 @@ impl PunctumStore {
 
         let base_cfg = pan.consensus().clone();
         let make_cfg = |enabled: bool,
+                        spectral_lossless: bool,
                         core_dim: usize,
                         shell_dim: usize,
-                        latency: bool,
-                        both_shells: bool|
+                        core_l2: f32,
+                        resid_l2: f32,
+                        latency: bool|
          -> crate::consensus::ConsensusConfig {
             let mut c = base_cfg.clone();
             c.enabled = enabled;
+            c.spectral_lossless = spectral_lossless;
             c.core_dim = core_dim;
             c.shell_dino_residual_dim = shell_dim;
+            c.core_l2_lambda = core_l2;
+            c.residual_l2_lambda = resid_l2;
             c.latency_weighting = latency;
             // Use 50 permutation draws inside ablation sweeps to keep latency low
             // while preserving the p < 0.05 alignment gate (min p = 1/51 ≈ 0.0196).
             c.rotation_null_draws = 50;
-            if both_shells {
-                for sp in &mut c.spokes {
-                    sp.role = crate::consensus::SpokeRole::CoreAndShell;
-                }
-            }
             c
         };
 
         let suite: Vec<(&str, crate::consensus::ConsensusConfig)> = vec![
-            ("unit-block-v2", make_cfg(false, 128, 128, false, false)),
-            ("unit-block-v2+latency", make_cfg(false, 128, 128, true, false)),
-            ("consensus-128-128", make_cfg(true, 128, 128, false, false)),
             (
-                "consensus-128-128+latency",
-                make_cfg(true, 128, 128, true, false),
+                "unit-block-v2",
+                make_cfg(false, false, 128, 128, 0.08, 0.08, false),
             ),
-            ("consensus-128-0-core-only", make_cfg(true, 128, 0, false, false)),
-            ("consensus-64-64", make_cfg(true, 64, 64, false, false)),
-            ("consensus-32-32", make_cfg(true, 32, 32, false, false)),
-            ("consensus-256-128", make_cfg(true, 256, 128, false, false)),
             (
-                "consensus-128-128-both-shells",
-                make_cfg(true, 128, 128, false, true),
+                "unit-block-v2+latency",
+                make_cfg(false, false, 128, 128, 0.08, 0.08, true),
+            ),
+            (
+                "consensus-v1-128-128",
+                make_cfg(true, false, 128, 128, 0.08, 0.12, false),
+            ),
+            (
+                "spectral-v2-iso",
+                make_cfg(true, true, 128, 0, 0.08, 0.08, false),
+            ),
+            (
+                "spectral-v2-prior",
+                make_cfg(true, true, 128, 0, 0.05, 0.14, false),
+            ),
+            (
+                "spectral-v2-prior+latency",
+                make_cfg(true, true, 128, 0, 0.05, 0.14, true),
+            ),
+            (
+                "spectral-v2-strong",
+                make_cfg(true, true, 128, 0, 0.04, 0.25, false),
+            ),
+            (
+                "spectral-v2-64-prior",
+                make_cfg(true, true, 64, 0, 0.05, 0.14, false),
+            ),
+            (
+                "spectral-v2-64-prior+latency",
+                make_cfg(true, true, 64, 0, 0.05, 0.14, true),
             ),
         ];
 
