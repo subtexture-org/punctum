@@ -43,6 +43,12 @@ pub struct ConsensusSpokeSpec {
 #[serde(default)]
 pub struct ConsensusConfig {
     pub enabled: bool,
+    /// When `true`, fit probes in lossless natural-spectrum orthogonal coordinates
+    /// (`M_core ⊕ S_sem ⊕ S_vis`) using orthonormal `Q_m = R_m * V_m^T` without
+    /// ZCA noise amplification or discarding spoke residuals (`consensus-core-v2`).
+    pub spectral_lossless: bool,
+    pub core_l2_lambda: f32,
+    pub residual_l2_lambda: f32,
     pub core_dim: usize,
     pub shell_dino_residual_dim: usize,
     pub min_anchors: usize,
@@ -56,12 +62,15 @@ impl Default for ConsensusConfig {
     fn default() -> Self {
         Self {
             enabled: true,
+            spectral_lossless: true,
+            core_l2_lambda: 0.05,
+            residual_l2_lambda: 0.14,
             core_dim: 128,
             shell_dino_residual_dim: 128,
             min_anchors: 32,
             target_anchors: 2500,
             rotation_null_draws: 1000,
-            latency_weighting: true,
+            latency_weighting: false,
             spokes: vec![
                 ConsensusSpokeSpec {
                     name: "qwen3-vl".into(),
@@ -99,6 +108,10 @@ pub struct FittedSpoke {
     /// Produces scale-normalized core coordinates directly from `(x - mean)` so probe weights
     /// fold back into native Pan coordinates with zero approximation error.
     pub w_core: Vec<f32>,
+    /// Exact orthonormal spectral projector `Q_core = R_m * V_k^T` (`core_dim x native_dim`,
+    /// row-major, `Q_core * Q_core^T = I`). Preserves the natural singular-value spectrum
+    /// for lossless `M_core ⊕ S_sem ⊕ S_vis` orthogonal decomposition.
+    pub q_core: Vec<f32>,
     /// Orthogonal visual craft residual projector (`shell_dim x native_dim`, row-major),
     /// populated only for `SpokeRole::CoreAndShell` spokes.
     pub shell_dim: usize,
@@ -170,6 +183,73 @@ impl FittedSpoke {
             *slot = acc;
         }
         out
+    }
+
+    /// Orthonormal spectral core projection `c_m = Q_core * (x - mean)` (`core_dim`).
+    pub fn project_spectral_core(&self, x: &[f32]) -> Vec<f32> {
+        debug_assert_eq!(x.len(), self.native_dim);
+        let mut out = vec![0.0_f32; self.core_dim];
+        for (r, slot) in out.iter_mut().enumerate() {
+            let row = &self.q_core[r * self.native_dim..(r + 1) * self.native_dim];
+            let mut acc = 0.0_f32;
+            for j in 0..self.native_dim {
+                acc += row[j] * (x[j] - self.mean[j]);
+            }
+            *slot = acc;
+        }
+        out
+    }
+
+    /// Exact full-rank spoke residual orthogonal to the shared consensus core:
+    /// `s_m = (x - mean) - Q_core^T * z_core` (`native_dim`).
+    pub fn project_spectral_residual(&self, x: &[f32], z_core: &[f32]) -> Vec<f32> {
+        debug_assert_eq!(x.len(), self.native_dim);
+        debug_assert_eq!(z_core.len(), self.core_dim);
+        let mut out = vec![0.0_f32; self.native_dim];
+        for j in 0..self.native_dim {
+            out[j] = x[j] - self.mean[j];
+        }
+        for (r, &zc_r) in z_core.iter().enumerate() {
+            if zc_r == 0.0 {
+                continue;
+            }
+            let row = &self.q_core[r * self.native_dim..(r + 1) * self.native_dim];
+            for j in 0..self.native_dim {
+                out[j] -= zc_r * row[j];
+            }
+        }
+        out
+    }
+
+    /// Compute `Q_core * v` (`core_dim`) for an arbitrary native-space weight vector `v`.
+    pub fn q_mul_vec(&self, v: &[f32]) -> Vec<f32> {
+        debug_assert_eq!(v.len(), self.native_dim);
+        let mut out = vec![0.0_f32; self.core_dim];
+        for (r, slot) in out.iter_mut().enumerate() {
+            let row = &self.q_core[r * self.native_dim..(r + 1) * self.native_dim];
+            let mut acc = 0.0_f64;
+            for j in 0..self.native_dim {
+                acc += (row[j] as f64) * (v[j] as f64);
+            }
+            *slot = acc as f32;
+        }
+        out
+    }
+
+    /// Accumulate `dst += alpha * Q_core^T * g` in native coordinates.
+    pub fn qt_mul_add(&self, g: &[f32], alpha: f32, dst: &mut [f32]) {
+        debug_assert_eq!(g.len(), self.core_dim);
+        debug_assert_eq!(dst.len(), self.native_dim);
+        for (r, &gr) in g.iter().enumerate() {
+            let coeff = alpha * gr;
+            if coeff == 0.0 {
+                continue;
+            }
+            let row = &self.q_core[r * self.native_dim..(r + 1) * self.native_dim];
+            for j in 0..self.native_dim {
+                dst[j] += coeff * row[j];
+            }
+        }
     }
 
     /// Fold linear probe weights `u_core` (weighted by `family_weight`) and optional `u_shell`
@@ -393,6 +473,15 @@ impl ConsensusWorkspace {
                 }
             }
 
+            // Orthonormal spectral projector Q_core = R_m * V_k^T (core_dim x D).
+            let rv = &rotations[m] * right_bases[m].transpose();
+            let mut q_core = vec![0.0_f32; core_dim * (*dim)];
+            for r in 0..core_dim {
+                for j in 0..*dim {
+                    q_core[r * (*dim) + j] = rv[(r, j)] as f32;
+                }
+            }
+
             // Orthogonal residual craft shell for CoreAndShell spokes.
             let mut shell_dim = 0_usize;
             let mut w_shell = Vec::new();
@@ -454,6 +543,7 @@ impl ConsensusWorkspace {
                 family_weight: family_weights[m] as f32,
                 mean: means[m].iter().map(|&v| v as f32).collect(),
                 w_core,
+                q_core,
                 shell_dim,
                 w_shell,
             });
@@ -553,6 +643,92 @@ impl ConsensusWorkspace {
         let p_horizon = (1.0 - captured_sq).sqrt();
 
         Some((z_core, z_shell, p_horizon))
+    }
+
+    /// Lossless natural-spectrum orthogonal decomposition for one image:
+    ///   `u_core = sqrt(M) * sum_m alpha_m * Q_m * (x_m - mu_m)`
+    ///   `s_m    = (x_m - mu_m) - Q_m^T * (u_core / sqrt(M))`
+    ///
+    /// Preserves exact Euclidean energy (`||u_core||^2 + sum ||s_m||^2 == sum ||x_m - mu_m||^2`
+    /// for 2 equally weighted spokes) with zero whitening noise amplification and zero
+    /// truncation, while also returning the image's Perceiver Horizon `p(x)`.
+    pub fn project_spectral_image(
+        &self,
+        vecs_by_index: &HashMap<&str, &[f32]>,
+    ) -> Option<(Vec<f32>, Vec<Vec<f32>>, f64)> {
+        let m_count = self.spokes.len();
+        if m_count == 0 {
+            return None;
+        }
+        let mut raw_spokes: Vec<&[f32]> = Vec::with_capacity(m_count);
+        for sp in &self.spokes {
+            let v = vecs_by_index
+                .get(sp.index.as_str())
+                .copied()
+                .filter(|v| v.len() == sp.native_dim)?;
+            raw_spokes.push(v);
+        }
+
+        let mut z_core = vec![0.0_f32; self.core_dim];
+        for (sp, v) in self.spokes.iter().zip(&raw_spokes) {
+            let c_m = sp.project_spectral_core(v);
+            let fw = sp.family_weight;
+            for d in 0..self.core_dim {
+                z_core[d] += fw * c_m[d];
+            }
+        }
+
+        let core_scale = (m_count as f32).sqrt();
+        let u_core: Vec<f32> = z_core.iter().map(|&v| v * core_scale).collect();
+        let mut residuals = Vec::with_capacity(m_count);
+        for (sp, v) in self.spokes.iter().zip(&raw_spokes) {
+            residuals.push(sp.project_spectral_residual(v, &z_core));
+        }
+
+        // Reuse the validated Perceiver Horizon p(x) definition from `project_image`.
+        let p_horizon = self
+            .project_image(vecs_by_index)
+            .map(|(_, _, p)| p)
+            .unwrap_or(0.5);
+
+        Some((u_core, residuals, p_horizon))
+    }
+
+    /// Analytically fold lossless spectral probe weights `(u_core_w, w_resids)` back into
+    /// native Pan index weights and a scalar bias offset:
+    ///
+    ///   `sum_m (w_m^pan dot x_m) + bias_offset == u_core_w dot u_core + sum_m (w_resids[m] dot s_m)`
+    ///
+    /// exact to floating-point precision for any `M >= 2` spokes.
+    pub fn fold_spectral_weights(
+        &self,
+        u_core_w: &[f32],
+        w_resids: &[&[f32]],
+    ) -> (Vec<Vec<f32>>, f32) {
+        let m_count = self.spokes.len();
+        debug_assert_eq!(u_core_w.len(), self.core_dim);
+        debug_assert_eq!(w_resids.len(), m_count);
+
+        let core_scale = (m_count as f32).sqrt();
+        let mut g_core: Vec<f32> = u_core_w.iter().map(|&w| w * core_scale).collect();
+        for (sp, &w_sm) in self.spokes.iter().zip(w_resids) {
+            let qw = sp.q_mul_vec(w_sm);
+            for d in 0..self.core_dim {
+                g_core[d] -= qw[d];
+            }
+        }
+
+        let mut native_weights = Vec::with_capacity(m_count);
+        let mut bias_offset = 0.0_f64;
+        for (sp, &w_sm) in self.spokes.iter().zip(w_resids) {
+            let mut w_pan = w_sm.to_vec();
+            sp.qt_mul_add(&g_core, sp.family_weight, &mut w_pan);
+            for j in 0..sp.native_dim {
+                bias_offset -= (w_pan[j] as f64) * (sp.mean[j] as f64);
+            }
+            native_weights.push(w_pan);
+        }
+        (native_weights, bias_offset as f32)
     }
 
     /// Compute Spearman correlation between mean trial `perceiverHorizonP` and
@@ -974,6 +1150,7 @@ mod tests {
                     optional: false,
                 },
             ],
+            ..ConsensusConfig::default()
         };
 
         let ws = ConsensusWorkspace::fit(&by_idx, &cfg).expect("consensus fit");
@@ -1094,5 +1271,135 @@ mod tests {
         assert!(fast > normal && normal > slow);
         assert!((normal - 1.0).abs() < 1e-6);
         assert!((misclick - 0.50).abs() < 1e-6);
+    }
+
+    #[test]
+    fn spectral_lossless_isometry_and_folding_are_exact() {
+        let mut rng = StdRng::seed_from_u64(0x5350_4543_5452_0001);
+        let (da, db, k) = (24, 18, 6);
+        let mut vecs_a = HashMap::new();
+        let mut vecs_b = HashMap::new();
+        for i in 0..80 {
+            let iri = format!("https://subtexture.org/acme/studio/pan/Image/sp_{i:04}");
+            let z: Vec<f32> = (0..k).map(|_| rng.gen_range(-1.0..1.0)).collect();
+            let mut va = vec![0.0_f32; da];
+            let mut vb = vec![0.0_f32; db];
+            for d in 0..k {
+                va[d] = z[d];
+                vb[d] = z[d];
+            }
+            for x in &mut va[k..] {
+                *x = rng.gen_range(-0.4..0.4);
+            }
+            for x in &mut vb[k..] {
+                *x = rng.gen_range(-0.4..0.4);
+            }
+            let na = va.iter().map(|x| x * x).sum::<f32>().sqrt();
+            let nb = vb.iter().map(|x| x * x).sum::<f32>().sqrt();
+            for x in &mut va {
+                *x /= na;
+            }
+            for x in &mut vb {
+                *x /= nb;
+            }
+            vecs_a.insert(iri.clone(), va);
+            vecs_b.insert(iri, vb);
+        }
+        let mut by_idx = HashMap::new();
+        by_idx.insert("a".to_string(), vecs_a.clone());
+        by_idx.insert("b".to_string(), vecs_b.clone());
+
+        let cfg = ConsensusConfig {
+            enabled: true,
+            spectral_lossless: true,
+            core_dim: k,
+            shell_dino_residual_dim: 4,
+            min_anchors: 16,
+            target_anchors: 80,
+            rotation_null_draws: 50,
+            spokes: vec![
+                ConsensusSpokeSpec {
+                    name: "a".into(),
+                    index: "a".into(),
+                    family: "fa".into(),
+                    role: SpokeRole::Core,
+                    optional: false,
+                },
+                ConsensusSpokeSpec {
+                    name: "b".into(),
+                    index: "b".into(),
+                    family: "fb".into(),
+                    role: SpokeRole::CoreAndShell,
+                    optional: false,
+                },
+            ],
+            ..ConsensusConfig::default()
+        };
+
+        let ws = ConsensusWorkspace::fit(&by_idx, &cfg).expect("workspace");
+        let u_core_w: Vec<f32> = (0..k).map(|i| 0.15 * (i as f32 + 1.0)).collect();
+        let w_sa: Vec<f32> = (0..da).map(|i| -0.07 + 0.01 * (i as f32)).collect();
+        let w_sb: Vec<f32> = (0..db).map(|i| 0.05 - 0.008 * (i as f32)).collect();
+        let (native_w, bias_off) = ws.fold_spectral_weights(&u_core_w, &[&w_sa, &w_sb]);
+
+        for i in 0..10 {
+            let iri = format!("https://subtexture.org/acme/studio/pan/Image/sp_{i:04}");
+            let va = &vecs_a[&iri];
+            let vb = &vecs_b[&iri];
+            let mut m = HashMap::new();
+            m.insert("a", va.as_slice());
+            m.insert("b", vb.as_slice());
+            let (u_core, resids, _) = ws.project_spectral_image(&m).expect("project_spectral");
+
+            // 1. Exact Pythagorean isometry: ||u_core||^2 + ||s_a||^2 + ||s_b||^2 == ||x_a^c||^2 + ||x_b^c||^2.
+            let centered_energy: f64 = va
+                .iter()
+                .zip(&ws.spokes[0].mean)
+                .map(|(x, mu)| ((x - mu) as f64).powi(2))
+                .sum::<f64>()
+                + vb.iter()
+                    .zip(&ws.spokes[1].mean)
+                    .map(|(x, mu)| ((x - mu) as f64).powi(2))
+                    .sum::<f64>();
+            let spectral_energy: f64 = u_core.iter().map(|&x| (x as f64).powi(2)).sum::<f64>()
+                + resids[0].iter().map(|&x| (x as f64).powi(2)).sum::<f64>()
+                + resids[1].iter().map(|&x| (x as f64).powi(2)).sum::<f64>();
+            assert!(
+                (centered_energy - spectral_energy).abs() < 1e-4,
+                "isometry mismatch: centered={centered_energy} spectral={spectral_energy}"
+            );
+
+            // 2. Exact analytical folding back to native coordinates.
+            let virtual_logit: f64 = u_core_w
+                .iter()
+                .zip(&u_core)
+                .map(|(&w, &z)| (w as f64) * (z as f64))
+                .sum::<f64>()
+                + w_sa
+                    .iter()
+                    .zip(&resids[0])
+                    .map(|(&w, &z)| (w as f64) * (z as f64))
+                    .sum::<f64>()
+                + w_sb
+                    .iter()
+                    .zip(&resids[1])
+                    .map(|(&w, &z)| (w as f64) * (z as f64))
+                    .sum::<f64>();
+            let folded_logit: f64 = native_w[0]
+                .iter()
+                .zip(va)
+                .map(|(&w, &x)| (w as f64) * (x as f64))
+                .sum::<f64>()
+                + native_w[1]
+                    .iter()
+                    .zip(vb)
+                    .map(|(&w, &x)| (w as f64) * (x as f64))
+                    .sum::<f64>()
+                + (bias_off as f64);
+            assert!(
+                (virtual_logit - folded_logit).abs() < 1e-4,
+                "folding mismatch: virtual={virtual_logit} folded={folded_logit}"
+            );
+        }
     }
 }

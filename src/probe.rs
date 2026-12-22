@@ -44,10 +44,12 @@ const MIN_COSINE_DISTANCE: f32 = 0.04;
 /// drowning out scene and composition during gradient descent.
 pub const PROBE_SCALING_VERSION: &str = "unit-block-v2";
 pub const CONSENSUS_SCALING_VERSION: &str = "consensus-core-v1";
+pub const CONSENSUS_V2_SCALING_VERSION: &str = "consensus-core-v2";
 const BLOCK_NORM_SCALE: f32 = 4.0;
 const CV_FOLDS: usize = 5;
 const CONSENSUS_CORE_VIRTUAL_INDEX: &str = "__consensus_core__";
 const CONSENSUS_SHELL_VIRTUAL_INDEX: &str = "__consensus_shell__";
+const CONSENSUS_RESID_VIRTUAL_PREFIX: &str = "__consensus_resid__";
 
 #[derive(Clone, Debug, Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
@@ -131,6 +133,12 @@ pub struct ImageAttribution {
     pub core_studium_logit: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub compare_core_studium_logit: Option<f64>,
+    /// Preference lift explained by language/semantic spoke residuals orthogonal to `M_core`
+    /// (`S_sem`, populated under lossless spectral `consensus-core-v2`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub semantic_residual_logit: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub compare_semantic_residual_logit: Option<f64>,
     /// Preference lift explained strictly by visual craft (`S_vis`: orthogonal DINOv3
     /// residual + color/light + pose/depth + expression).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -164,10 +172,13 @@ pub fn channel_slug_for_index(index: &str) -> String {
 
 #[derive(Clone, Debug)]
 struct ConsensusHeadState {
+    spectral_lossless: bool,
     u_core: Vec<f32>,
     u_shell: Vec<f32>,
+    u_spoke_resids: Vec<Vec<f32>>,
     core_baseline: f32,
     shell_baseline: f32,
+    spoke_resid_baselines: Vec<f32>,
 }
 
 #[derive(Clone, Debug)]
@@ -373,15 +384,33 @@ impl TrainedProbe {
         });
 
         if let Some(ws) = maybe_ws {
-            if let Some(probe) = Self::fit_folded_consensus_probe(
-                &active_specs,
-                vectors_by_index,
-                trials,
-                &trial_iris,
-                now,
-                use_latency_weight,
-                ws,
-            ) {
+            let use_spectral = consensus_cfg.is_some_and(|c| c.spectral_lossless);
+            let probe_opt = if use_spectral {
+                let c_l2 = consensus_cfg.map(|c| c.core_l2_lambda).unwrap_or(0.05);
+                let r_l2 = consensus_cfg.map(|c| c.residual_l2_lambda).unwrap_or(0.14);
+                Self::fit_spectral_consensus_probe(
+                    &active_specs,
+                    vectors_by_index,
+                    trials,
+                    &trial_iris,
+                    now,
+                    use_latency_weight,
+                    c_l2,
+                    r_l2,
+                    ws,
+                )
+            } else {
+                Self::fit_folded_consensus_probe(
+                    &active_specs,
+                    vectors_by_index,
+                    trials,
+                    &trial_iris,
+                    now,
+                    use_latency_weight,
+                    ws,
+                )
+            };
+            if let Some(probe) = probe_opt {
                 return Some(probe);
             }
         }
@@ -866,10 +895,13 @@ impl TrainedProbe {
             };
 
             consensus_heads.push(ConsensusHeadState {
+                spectral_lossless: false,
                 u_core: u_core.clone(),
                 u_shell: u_shell.clone(),
+                u_spoke_resids: Vec::new(),
                 core_baseline,
                 shell_baseline,
+                spoke_resid_baselines: Vec::new(),
             });
 
             // Fold consensus weights analytically back into native Pan index slots.
@@ -959,6 +991,363 @@ impl TrainedProbe {
             index_specs: active_specs.to_vec(),
             heads: folded_heads,
             scaling_version: CONSENSUS_SCALING_VERSION.to_string(),
+            cv_accuracy,
+            cv_pairs,
+            consensus: Some(ws),
+            consensus_heads,
+        })
+    }
+
+    /// Fit a 5-head ensemble in lossless natural-spectrum orthogonal coordinates
+    /// (`M_core ⊕ S_sem ⊕ S_vis ⊕ deterministic`) with structured group-ridge
+    /// regularization `(core_l2_lambda, residual_l2_lambda)`, folding weights
+    /// analytically back into native Pan index coordinates with zero information loss.
+    #[allow(clippy::too_many_arguments)]
+    fn fit_spectral_consensus_probe(
+        active_specs: &[ProbeIndexSpec],
+        vectors_by_index: &HashMap<String, HashMap<String, Vec<f32>>>,
+        trials: &[TrialRecord],
+        trial_iris: &HashSet<&str>,
+        now: DateTime<FixedOffset>,
+        use_latency_weight: bool,
+        core_l2_lambda: f32,
+        residual_l2_lambda: f32,
+        ws: Arc<ConsensusWorkspace>,
+    ) -> Option<Self> {
+        let spoke_names: HashSet<&str> = ws.spoke_index_set().into_iter().collect();
+        let m_spokes = ws.spokes.len();
+
+        // Virtual specs: [M_core, spoke_resid_0, ..., spoke_resid_{M-1}, ...non-spoke specs]
+        let mut virt_specs: Vec<ProbeIndexSpec> = Vec::new();
+        virt_specs.push(ProbeIndexSpec {
+            index: CONSENSUS_CORE_VIRTUAL_INDEX.into(),
+            dim: ws.core_dim,
+            l2_lambda: core_l2_lambda,
+            optional: false,
+            raw: false,
+        });
+        for (si, sp) in ws.spokes.iter().enumerate() {
+            virt_specs.push(ProbeIndexSpec {
+                index: format!("{CONSENSUS_RESID_VIRTUAL_PREFIX}{si}"),
+                dim: sp.native_dim,
+                l2_lambda: residual_l2_lambda,
+                optional: false,
+                raw: false,
+            });
+        }
+        let non_spoke_offset = virt_specs.len();
+        let mut non_spoke_orig_indices: Vec<usize> = Vec::new();
+        for (orig_m, spec) in active_specs.iter().enumerate() {
+            if !spoke_names.contains(spec.index.as_str()) {
+                non_spoke_orig_indices.push(orig_m);
+                virt_specs.push(spec.clone());
+            }
+        }
+
+        // Compute per-dimension (mean, inv_std) for raw non-spoke specs.
+        let mut norm_stats: Vec<Option<(Vec<f32>, Vec<f32>)>> = vec![None; virt_specs.len()];
+        for (vm, spec) in virt_specs.iter().enumerate().skip(non_spoke_offset) {
+            if !spec.raw {
+                continue;
+            }
+            let mut mean = vec![0.0_f64; spec.dim];
+            let mut m2 = vec![0.0_f64; spec.dim];
+            let mut count = 0_usize;
+            if let Some(map) = vectors_by_index.get(&spec.index) {
+                for &iri in trial_iris {
+                    if let Some(v) = map.get(iri) {
+                        if v.len() == spec.dim {
+                            count += 1;
+                            let n = count as f64;
+                            for j in 0..spec.dim {
+                                let x = v[j] as f64;
+                                let delta = x - mean[j];
+                                mean[j] += delta / n;
+                                m2[j] += delta * (x - mean[j]);
+                            }
+                        }
+                    }
+                }
+            }
+            let mean_f32: Vec<f32> = mean.iter().map(|&m| m as f32).collect();
+            let block_factor = BLOCK_NORM_SCALE / (spec.dim.max(1) as f32).sqrt();
+            let inv_std_f32: Vec<f32> = if count >= 2 {
+                m2.iter()
+                    .map(|&s| {
+                        let std = (s / (count as f64)).sqrt();
+                        if std > 1e-6 {
+                            ((1.0 / std) as f32) * block_factor
+                        } else {
+                            0.0_f32
+                        }
+                    })
+                    .collect()
+            } else {
+                vec![0.0_f32; spec.dim]
+            };
+            norm_stats[vm] = Some((mean_f32, inv_std_f32));
+        }
+
+        // Pre-project every unique trial image into lossless spectral coordinates once.
+        let mut projected_cache: HashMap<&str, (Vec<f32>, Vec<Vec<f32>>)> =
+            HashMap::with_capacity(trial_iris.len());
+        for &iri in trial_iris {
+            let mut sp_map = HashMap::with_capacity(m_spokes);
+            let mut all_present = true;
+            for sp in &ws.spokes {
+                if let Some(v) = vectors_by_index
+                    .get(&sp.index)
+                    .and_then(|m| m.get(iri))
+                    .filter(|v| v.len() == sp.native_dim)
+                {
+                    sp_map.insert(sp.index.as_str(), v.as_slice());
+                } else {
+                    all_present = false;
+                    break;
+                }
+            }
+            if all_present {
+                if let Some((uc, resids, _)) = ws.project_spectral_image(&sp_map) {
+                    projected_cache.insert(iri, (uc, resids));
+                }
+            }
+        }
+
+        let gather_virtual = |iri: &str| -> Option<Vec<Option<Vec<f32>>>> {
+            let (uc, resids) = projected_cache.get(iri)?;
+            let mut out = Vec::with_capacity(virt_specs.len());
+            out.push(Some(uc.iter().map(|&x| x * BLOCK_NORM_SCALE).collect()));
+            for r in resids {
+                out.push(Some(r.iter().map(|&x| x * BLOCK_NORM_SCALE).collect()));
+            }
+            for (vm, spec) in virt_specs.iter().enumerate().skip(non_spoke_offset) {
+                let maybe_v = vectors_by_index
+                    .get(&spec.index)
+                    .and_then(|map| map.get(iri))
+                    .filter(|v| v.len() == spec.dim);
+                match maybe_v {
+                    Some(v) => {
+                        if let Some((ref mean, ref inv_std)) = norm_stats[vm] {
+                            let mut z = Vec::with_capacity(spec.dim);
+                            for j in 0..spec.dim {
+                                z.push((v[j] - mean[j]) * inv_std[j]);
+                            }
+                            out.push(Some(z));
+                        } else {
+                            out.push(Some(v.iter().map(|&x| x * BLOCK_NORM_SCALE).collect()));
+                        }
+                    }
+                    None => {
+                        if spec.optional {
+                            out.push(None);
+                        } else {
+                            return None;
+                        }
+                    }
+                }
+            }
+            Some(out)
+        };
+
+        let mut examples: Vec<MultiTrainingExample> = Vec::new();
+        for t in trials {
+            if t.is_afk {
+                continue;
+            }
+            let age_days = (now - t.created_date).num_seconds().max(0) as f64 / 86_400.0;
+            let lat_w = if use_latency_weight {
+                latency_margin_weight(t.decision_milliseconds)
+            } else {
+                1.0
+            };
+            let weight = (temporal_sample_weight(age_days, None, 21.0, 7.0, 0.5) * lat_w) as f32;
+            if weight < 1e-4 {
+                continue;
+            }
+            match (t.trial_format, t.trial_outcome) {
+                (TrialFormat::Solo, TrialOutcome::Liked | TrialOutcome::Disliked) => {
+                    if let Some(c) = t.candidates.first() {
+                        if let Some(vecs) = gather_virtual(&c.image_id) {
+                            examples.push(MultiTrainingExample::Solo {
+                                vecs,
+                                liked: t.trial_outcome == TrialOutcome::Liked,
+                                weight,
+                            });
+                        }
+                    }
+                }
+                (TrialFormat::Duel | TrialFormat::Trio | TrialFormat::Quad, TrialOutcome::Selected) => {
+                    if let Some(win_iri) = &t.winner_id {
+                        let mut cands = Vec::with_capacity(t.candidates.len());
+                        let mut win_idx = None;
+                        for c in &t.candidates {
+                            if let Some(vecs) = gather_virtual(&c.image_id) {
+                                if &c.image_id == win_iri {
+                                    win_idx = Some(cands.len());
+                                }
+                                cands.push(vecs);
+                            }
+                        }
+                        if let Some(wi) = win_idx {
+                            if cands.len() >= 2 {
+                                examples.push(MultiTrainingExample::Slate {
+                                    candidates: cands,
+                                    winner_idx: wi,
+                                    weight,
+                                });
+                            }
+                        }
+                    }
+                }
+                (TrialFormat::Duel | TrialFormat::Trio | TrialFormat::Quad, TrialOutcome::None) => {
+                    for c in &t.candidates {
+                        if let Some(vecs) = gather_virtual(&c.image_id) {
+                            examples.push(MultiTrainingExample::Solo {
+                                vecs,
+                                liked: false,
+                                weight: weight * 0.5,
+                            });
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if examples.len() < 3 {
+            return None;
+        }
+
+        let mut rng = StdRng::seed_from_u64(0x5055_4E43_5455_4D01 ^ (examples.len() as u64));
+        let mut folded_heads = Vec::with_capacity(ENSEMBLE_HEADS);
+        let mut consensus_heads = Vec::with_capacity(ENSEMBLE_HEADS);
+
+        for head_idx in 0..ENSEMBLE_HEADS {
+            let mut mult = vec![0.0_f32; examples.len()];
+            if head_idx == 0 {
+                mult.fill(1.0);
+            } else {
+                for _ in 0..examples.len() {
+                    let pick = rng.gen_range(0..examples.len());
+                    mult[pick] += 1.0;
+                }
+            }
+            let vhead = fit_single_multi_head(&virt_specs, &examples, &mult);
+
+            let u_core: Vec<f32> = vhead.weights_by_index[0]
+                .iter()
+                .map(|&w| w * BLOCK_NORM_SCALE)
+                .collect();
+            let mut u_spoke_resids: Vec<Vec<f32>> = Vec::with_capacity(m_spokes);
+            for si in 0..m_spokes {
+                u_spoke_resids.push(
+                    vhead.weights_by_index[1 + si]
+                        .iter()
+                        .map(|&w| w * BLOCK_NORM_SCALE)
+                        .collect(),
+                );
+            }
+
+            let mut sum_core = 0.0_f64;
+            let mut sum_resids = vec![0.0_f64; m_spokes];
+            for (uc, resids) in projected_cache.values() {
+                sum_core += dot(&u_core, uc) as f64;
+                for si in 0..m_spokes {
+                    sum_resids[si] += dot(&u_spoke_resids[si], &resids[si]) as f64;
+                }
+            }
+            let denom = projected_cache.len().max(1) as f64;
+            let core_baseline = (sum_core / denom) as f32;
+            let spoke_resid_baselines: Vec<f32> =
+                sum_resids.iter().map(|&s| (s / denom) as f32).collect();
+
+            let resid_slices: Vec<&[f32]> = u_spoke_resids.iter().map(|v| v.as_slice()).collect();
+            let (folded_spoke_w, spoke_bias_off) =
+                ws.fold_spectral_weights(&u_core, &resid_slices);
+
+            consensus_heads.push(ConsensusHeadState {
+                spectral_lossless: true,
+                u_core,
+                u_shell: Vec::new(),
+                u_spoke_resids,
+                core_baseline,
+                shell_baseline: 0.0,
+                spoke_resid_baselines,
+            });
+
+            let mut native_weights: Vec<Vec<f32>> = active_specs
+                .iter()
+                .map(|s| vec![0.0_f32; s.dim])
+                .collect();
+            let mut native_pb: Vec<Option<f32>> = vec![None; active_specs.len()];
+            let mut native_baselines = vec![0.0_f32; active_specs.len()];
+            let mut native_bias = vhead.bias + spoke_bias_off;
+
+            for (si, sp) in ws.spokes.iter().enumerate() {
+                if let Some(orig_m) = active_specs.iter().position(|s| s.index == sp.index) {
+                    native_weights[orig_m] = folded_spoke_w[si].clone();
+                }
+            }
+
+            for (k, &orig_m) in non_spoke_orig_indices.iter().enumerate() {
+                let vm = non_spoke_offset + k;
+                let spec = &active_specs[orig_m];
+                let mut w_m = vhead.weights_by_index[vm].clone();
+                let mut pb_m = vhead.present_bias_by_index[vm];
+                if let Some((ref mean, ref inv_std)) = norm_stats[vm] {
+                    let mut offset = 0.0_f64;
+                    for j in 0..spec.dim {
+                        let scaled_w = w_m[j] * inv_std[j];
+                        w_m[j] = scaled_w;
+                        offset -= (scaled_w as f64) * (mean[j] as f64);
+                    }
+                    if spec.optional {
+                        pb_m = Some(pb_m.unwrap_or(0.0) + offset as f32);
+                    } else {
+                        native_bias += offset as f32;
+                    }
+                } else {
+                    for w_j in &mut w_m {
+                        *w_j *= BLOCK_NORM_SCALE;
+                    }
+                }
+                native_weights[orig_m] = w_m;
+                native_pb[orig_m] = pb_m;
+            }
+
+            for (m, spec) in active_specs.iter().enumerate() {
+                let mut sum_raw = 0.0_f64;
+                if let Some(map) = vectors_by_index.get(&spec.index) {
+                    let pb_m = native_pb[m].unwrap_or(0.0);
+                    for &iri in trial_iris {
+                        if let Some(v) = map.get(iri) {
+                            if v.len() == spec.dim {
+                                sum_raw += (dot(&native_weights[m], v) + pb_m) as f64;
+                            }
+                        }
+                    }
+                }
+                native_baselines[m] = if !trial_iris.is_empty() {
+                    (sum_raw / (trial_iris.len() as f64)) as f32
+                } else {
+                    0.0
+                };
+            }
+
+            folded_heads.push(MultiIndexLinearHead {
+                weights_by_index: native_weights,
+                present_bias_by_index: native_pb,
+                baseline_logit_by_index: native_baselines,
+                bias: native_bias,
+            });
+        }
+
+        let (cv_accuracy, cv_pairs) = compute_5fold_cv_accuracy(&virt_specs, &examples);
+
+        Some(Self {
+            index_specs: active_specs.to_vec(),
+            heads: folded_heads,
+            scaling_version: CONSENSUS_V2_SCALING_VERSION.to_string(),
             cv_accuracy,
             cv_pairs,
             consensus: Some(ws),
@@ -1191,14 +1580,15 @@ impl TrainedProbe {
             None => (None, None, None),
         };
 
-        // Compute Studium (M_core), Visual Craft Shell (S_vis), Identity, and Perceiver Horizon p(x).
+        // Compute Studium (M_core), Semantic Residual (S_sem), Visual Craft Shell (S_vis),
+        // Identity, and Perceiver Horizon p(x).
         let round4 = |v: f64| (v * 10000.0).round() / 10000.0;
-        let eval_consensus = |vecs: &[Option<&Vec<f32>>]| -> (Option<f64>, Option<f64>, Option<f64>) {
+        let eval_consensus = |vecs: &[Option<&Vec<f32>>]| -> (Option<f64>, Option<f64>, Option<f64>, Option<f64>) {
             let Some(ref ws) = self.consensus else {
-                return (None, None, None);
+                return (None, None, None, None);
             };
             if self.consensus_heads.is_empty() {
-                return (None, None, None);
+                return (None, None, None, None);
             }
             let mut sp_map = HashMap::with_capacity(ws.spokes.len());
             for (m, spec) in self.index_specs.iter().enumerate() {
@@ -1206,10 +1596,48 @@ impl TrainedProbe {
                     sp_map.insert(spec.index.as_str(), v.as_slice());
                 }
             }
-            let Some((zc, zs, p_hor)) = ws.project_image(&sp_map) else {
-                return (None, None, None);
-            };
             let ch_f = self.consensus_heads.len() as f64;
+            if self.consensus_heads[0].spectral_lossless {
+                let Some((uc, resids, p_hor)) = ws.project_spectral_image(&sp_map) else {
+                    return (None, None, None, None);
+                };
+                let core_cen = self
+                    .consensus_heads
+                    .iter()
+                    .map(|ch| (dot(&ch.u_core, &uc) - ch.core_baseline) as f64)
+                    .sum::<f64>()
+                    / ch_f;
+                let mut sem_cen = 0.0_f64;
+                let mut vis_cen = 0.0_f64;
+                let mut has_sem = false;
+                for (si, sp) in ws.spokes.iter().enumerate() {
+                    let r_cen = self
+                        .consensus_heads
+                        .iter()
+                        .map(|ch| {
+                            (dot(&ch.u_spoke_resids[si], &resids[si])
+                                - ch.spoke_resid_baselines[si]) as f64
+                        })
+                        .sum::<f64>()
+                        / ch_f;
+                    match sp.role {
+                        crate::consensus::SpokeRole::CoreAndShell => vis_cen += r_cen,
+                        crate::consensus::SpokeRole::Core => {
+                            has_sem = true;
+                            sem_cen += r_cen;
+                        }
+                    }
+                }
+                return (
+                    Some(core_cen),
+                    has_sem.then_some(sem_cen),
+                    Some(vis_cen),
+                    Some(p_hor),
+                );
+            }
+            let Some((zc, zs, p_hor)) = ws.project_image(&sp_map) else {
+                return (None, None, None, None);
+            };
             let core_cen = self
                 .consensus_heads
                 .iter()
@@ -1225,13 +1653,13 @@ impl TrainedProbe {
             } else {
                 0.0
             };
-            (Some(core_cen), Some(shell_cen), Some(p_hor))
+            (Some(core_cen), None, Some(shell_cen), Some(p_hor))
         };
 
-        let (core_a, shell_res_a, horizon_a) = eval_consensus(&img_vecs);
-        let (core_b, shell_res_b, horizon_b) = match cmp_vecs.as_ref() {
+        let (core_a, sem_res_a, shell_res_a, horizon_a) = eval_consensus(&img_vecs);
+        let (core_b, sem_res_b, shell_res_b, horizon_b) = match cmp_vecs.as_ref() {
             Some(cv) => eval_consensus(cv),
-            None => (None, None, None),
+            None => (None, None, None, None),
         };
 
         let mut det_craft_a = 0.0_f64;
@@ -1284,6 +1712,8 @@ impl TrainedProbe {
             dominant_channel: best_driver.map(|(_, s)| s),
             core_studium_logit: core_a.map(round4),
             compare_core_studium_logit: core_b.map(round4),
+            semantic_residual_logit: sem_res_a.map(round4),
+            compare_semantic_residual_logit: sem_res_b.map(round4),
             visual_craft_shell_logit,
             compare_visual_craft_shell_logit,
             identity_logit: id_a,
@@ -2239,6 +2669,7 @@ mod tests {
 
         let cfg = ConsensusConfig {
             enabled: true,
+            spectral_lossless: false,
             core_dim: d_lat,
             shell_dino_residual_dim: 4,
             min_anchors: 32,
@@ -2261,7 +2692,44 @@ mod tests {
                     optional: false,
                 },
             ],
+            ..ConsensusConfig::default()
         };
+
+        let mut cfg_v2 = cfg.clone();
+        cfg_v2.spectral_lossless = true;
+        let probe_v2 = TrainedProbe::fit_multi_index_with_consensus(
+            &specs,
+            &by_idx,
+            &trials,
+            ts,
+            Some(&cfg_v2),
+        )
+        .expect("spectral v2 probe fits");
+        assert_eq!(probe_v2.scaling_version(), CONSENSUS_V2_SCALING_VERSION);
+        assert!(probe_v2.cv_accuracy().unwrap_or(0.0) >= 0.90);
+        let attr_v2 = probe_v2
+            .attribute_pair(
+                "punctum",
+                "https://subtexture.org/acme/studio/pan/Image/cw_00",
+                Some("https://subtexture.org/acme/studio/pan/Image/cl_00"),
+                &by_idx,
+            )
+            .expect("v2 attribution");
+        assert!(attr_v2.core_studium_logit.is_some());
+        assert!(attr_v2.semantic_residual_logit.is_some());
+        assert!(attr_v2.visual_craft_shell_logit.is_some());
+        let sum_delta = (attr_v2.core_studium_logit.unwrap()
+            - attr_v2.compare_core_studium_logit.unwrap())
+            + (attr_v2.semantic_residual_logit.unwrap()
+                - attr_v2.compare_semantic_residual_logit.unwrap())
+            + (attr_v2.visual_craft_shell_logit.unwrap()
+                - attr_v2.compare_visual_craft_shell_logit.unwrap())
+            + (attr_v2.identity_logit.unwrap() - attr_v2.compare_identity_logit.unwrap());
+        assert!(
+            (sum_delta - attr_v2.delta_logit.unwrap()).abs() < 5e-3,
+            "4-way v2 attribution must sum to delta_logit: sum={sum_delta} delta={:?}",
+            attr_v2.delta_logit
+        );
 
         let probe = TrainedProbe::fit_multi_index_with_consensus(
             &specs,
