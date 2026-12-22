@@ -318,6 +318,7 @@ pub struct PanClient {
     pan_url: String,
     iris_url: String,
     embeddings: Vec<EmbeddingSpec>,
+    consensus: crate::consensus::ConsensusConfig,
     client: Option<reqwest::blocking::Client>,
     service_token: Arc<ServiceToken>,
     stores_cache: RwLock<(Option<Instant>, Vec<PanStoreMeta>)>,
@@ -363,6 +364,7 @@ impl PanClient {
             pan_url: pan_url.into().trim_end_matches('/').to_string(),
             iris_url: format!("http://127.0.0.1:{DEFAULT_IRIS_PORT}"),
             embeddings,
+            consensus: crate::consensus::ConsensusConfig::default(),
             client: Some(client),
             service_token: Arc::new(ServiceToken::punctumd()),
             stores_cache: RwLock::new((None, Vec::new())),
@@ -384,6 +386,15 @@ impl PanClient {
     pub fn with_service_token(mut self, service_token: Arc<ServiceToken>) -> Self {
         self.service_token = service_token;
         self
+    }
+
+    pub fn with_consensus(mut self, consensus: crate::consensus::ConsensusConfig) -> Self {
+        self.consensus = consensus;
+        self
+    }
+
+    pub fn consensus(&self) -> &crate::consensus::ConsensusConfig {
+        &self.consensus
     }
 
     pub fn iris_url(&self) -> &str {

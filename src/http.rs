@@ -296,13 +296,15 @@ fn validate_axis(ps: &PunctumStore, raw: Option<&str>) -> Result<String, Respons
         title = "punctumd",
         description = "Punctum — standalone non-verbal preference engine for Subtexture. Rapid 1-up/2-up/4-up choice trials, feature-space gray-zone discovery, cross-squaddie dual-baseline scoring (`globalScore` + `storePercentile`), and non-blocking forward prompt advice."
     ),
-    paths(health, whoami, list_stores, get_axes, get_status, post_rescore, get_queue, post_trial, post_reject, get_wins, get_attribution, post_attribution, post_score_text, advise, sparql_get, sparql_post),
+    paths(health, whoami, list_stores, get_axes, get_status, get_consensus, post_rescore, get_queue, post_trial, post_reject, get_wins, get_attribution, post_attribution, post_score_text, advise, sparql_get, sparql_post),
     components(schemas(
         ErrorBody,
         AxesResponse,
         crate::store::AxisSummary,
         StatusResponse,
         crate::store::AxisStatus,
+        crate::consensus::ConsensusDiagnostics,
+        crate::consensus::SpokeRole,
         crate::store::WinsResponse,
         crate::store::WinRow,
         crate::store::DefeatedCandidate,
@@ -348,6 +350,7 @@ pub fn router(app: Shared) -> Router {
     let store_routes = Router::new()
         .route("/punctum/{org}/{store}/axes", get(get_axes))
         .route("/punctum/{org}/{store}/status", get(get_status))
+        .route("/punctum/{org}/{store}/consensus", get(get_consensus))
         .route("/punctum/{org}/{store}/rescore", post(post_rescore))
         .route("/punctum/{org}/{store}/queue", get(get_queue))
         .route("/punctum/{org}/{store}/trials", post(post_trial))
@@ -1185,6 +1188,47 @@ pub struct AttributionBatchRequest {
 pub struct AttributionBatchResponse {
     pub axis: String,
     pub items: Vec<crate::probe::ImageAttribution>,
+}
+
+#[derive(Deserialize, utoipa::IntoParams)]
+struct ConsensusParams {
+    #[serde(default)]
+    axis: Option<String>,
+}
+
+#[utoipa::path(
+    get,
+    path = "/punctum/{org}/{store}/consensus",
+    tag = "attribution",
+    params(
+        ("org" = String, Path, description = "judge org"),
+        ("store" = String, Path, description = "judge store"),
+        ConsensusParams
+    ),
+    description = "Inspect the fitted M_core + S_vis Generalized Procrustes consensus workspace diagnostics, 5-fold cross-spoke holdout alignment, rotation null p-value, and Perceiver Horizon latency correlation.",
+    responses((status = 200, body = crate::consensus::ConsensusDiagnostics), (status = 400, body = ErrorBody), (status = 404, body = ErrorBody))
+)]
+async fn get_consensus(
+    State(app): State<Shared>,
+    Path(id): Path<(String, String)>,
+    Query(q): Query<ConsensusParams>,
+) -> Response {
+    let ps = match find_store(&app, &id) {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    let axis = match validate_axis(&ps, q.axis.as_deref()) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    let pan = Arc::clone(&app.pan);
+    let res = tokio::task::spawn_blocking(move || ps.consensus_diagnostics_via_pan(&pan, &axis))
+        .await;
+    match res {
+        Ok(Ok(diag)) => Json(diag).into_response(),
+        Ok(Err(e)) => error(StatusCode::INTERNAL_SERVER_ERROR, e),
+        Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
 }
 
 #[utoipa::path(

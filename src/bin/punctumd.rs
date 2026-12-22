@@ -142,6 +142,7 @@ async fn run() -> anyhow::Result<()> {
     let pan = Arc::new(
         PanClient::new(&cfg.pan_url, cfg.embeddings.clone())
             .with_iris_url(&cfg.iris_url)
+            .with_consensus(cfg.consensus.clone())
             .with_service_token(Arc::clone(&service_token)),
     );
     {

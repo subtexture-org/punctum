@@ -128,6 +128,8 @@ pub struct Config {
     pub identity: String,
     #[serde(default = "default_embeddings")]
     pub embeddings: Vec<EmbeddingSpec>,
+    #[serde(default)]
+    pub consensus: crate::consensus::ConsensusConfig,
 }
 
 fn default_port() -> u16 {
@@ -159,6 +161,7 @@ impl Default for Config {
             iris_url: default_iris_url(),
             identity: default_identity(),
             embeddings: default_embeddings(),
+            consensus: crate::consensus::ConsensusConfig::default(),
         }
     }
 }
@@ -172,6 +175,7 @@ struct RawOwnConfig {
     iris_url: Option<String>,
     identity: Option<String>,
     embeddings: Option<Vec<EmbeddingSpec>>,
+    consensus: Option<crate::consensus::ConsensusConfig>,
     daemons: BTreeMap<String, String>,
 }
 
@@ -289,6 +293,7 @@ impl Config {
             Some(list) if !list.is_empty() => list,
             _ => default_embeddings(),
         };
+        let consensus = own.consensus.unwrap_or_default();
 
         Ok(Self {
             port,
@@ -297,6 +302,7 @@ impl Config {
             iris_url,
             identity,
             embeddings,
+            consensus,
         })
     }
 
