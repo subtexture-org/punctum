@@ -6,6 +6,7 @@
 use std::path::PathBuf;
 
 pub mod config;
+pub mod consensus;
 pub mod http;
 pub mod model;
 pub mod probe;

@@ -38,6 +38,7 @@ chrono = { version = "0.4", features = ["serde"] }
 rand = "0.8"
 sha2 = "0.10"
 half = "2"
+nalgebra = { version = "0.33", default-features = false, features = ["std"] }
 
 axum = "0.8"
 utoipa = { version = "5", features = ["axum_extras", "chrono"] }

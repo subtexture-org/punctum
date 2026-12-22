@@ -1128,9 +1128,13 @@ impl PunctumStore {
             if specs.len() != idx_set.len() {
                 continue;
             }
-            if let Some(probe) =
-                crate::probe::TrainedProbe::fit_multi_index(&specs, &vectors_by_index, &trials, ts)
-            {
+            if let Some(probe) = crate::probe::TrainedProbe::fit_multi_index_with_consensus(
+                &specs,
+                &vectors_by_index,
+                &trials,
+                ts,
+                Some(pan.consensus()),
+            ) {
                 let key: Vec<String> = idx_set.iter().map(|(n, _)| n.clone()).collect();
                 fitted.insert(key, probe);
             }
@@ -1759,9 +1763,13 @@ impl PunctumStore {
             if specs.len() != idx_set.len() {
                 continue;
             }
-            if let Some(probe) =
-                crate::probe::TrainedProbe::fit_multi_index(&specs, &vectors_by_index, &trials, ts)
-            {
+            if let Some(probe) = crate::probe::TrainedProbe::fit_multi_index_with_consensus(
+                &specs,
+                &vectors_by_index,
+                &trials,
+                ts,
+                Some(pan.consensus()),
+            ) {
                 let key: Vec<String> = idx_set.iter().map(|(n, _)| n.clone()).collect();
                 fitted.insert(key, probe);
             }
@@ -1775,6 +1783,37 @@ impl PunctumStore {
             }
         }
         Ok(fitted)
+    }
+
+    /// Return fitted `M_core ⊕ S_vis` consensus diagnostics for an axis, fitting
+    /// probes on demand if not yet cached in memory.
+    pub fn consensus_diagnostics_via_pan(
+        &self,
+        pan: &crate::vectors::PanClient,
+        axis: &str,
+    ) -> anyhow::Result<crate::consensus::ConsensusDiagnostics> {
+        let probes = self.ensure_probes_for_axis(pan, axis)?;
+        if let Some(diag) = probes
+            .values()
+            .filter_map(|p| p.consensus_diagnostics())
+            .max_by_key(|d| d.anchors_used)
+        {
+            return Ok(diag.clone());
+        }
+        Ok(crate::consensus::ConsensusDiagnostics {
+            active: false,
+            core_dim: 0,
+            shell_dim: 0,
+            anchors_used: 0,
+            spokes: Vec::new(),
+            families: Vec::new(),
+            mean_anchor_cosine: 0.0,
+            holdout_cosine: 0.0,
+            rotation_null_p: 1.0,
+            rotation_null_draws: 0,
+            latency_horizon_spearman: None,
+            latency_horizon_trials: 0,
+        })
     }
 
     /// Resolve a full Pan IRI, `{org}/{store}/{id}` shorthand, or bare `<id>` into
