@@ -81,6 +81,32 @@ pub struct AxisRescoreRecord {
     pub cv_pairs: Option<usize>,
 }
 
+#[derive(Clone, Debug, serde::Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AblationVariantResult {
+    pub variant: String,
+    pub scaling_version: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cv_accuracy: Option<f64>,
+    pub cv_pairs: usize,
+    pub core_dim: usize,
+    pub shell_dim: usize,
+    pub anchors_used: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mean_anchor_cosine: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub holdout_cosine: Option<f64>,
+}
+
+#[derive(Clone, Debug, serde::Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct AblationReport {
+    pub axis: String,
+    pub trials: usize,
+    pub indexes: Vec<String>,
+    pub variants: Vec<AblationVariantResult>,
+}
+
 pub fn next_rescore_at_trial(count: usize) -> usize {
     if count < 3 {
         3
@@ -1813,6 +1839,154 @@ impl PunctumStore {
             rotation_null_draws: 0,
             latency_horizon_spearman: None,
             latency_horizon_trials: 0,
+        })
+    }
+
+    /// Run a read-only head-to-head 5-fold CV ablation on one axis across
+    /// baseline (`unit-block-v2`) and `M_core ⊕ S_vis` consensus variants using
+    /// the exact same trial set and fetched Pan embeddings. Does not mutate
+    /// cached probes or on-disk scores.
+    pub fn ablation_via_pan(
+        &self,
+        pan: &crate::vectors::PanClient,
+        axis: &str,
+    ) -> anyhow::Result<AblationReport> {
+        let axis_slug = canonical_axis_slug(axis);
+        let trials: Vec<TrialRecord> = self
+            .trials_log
+            .read()
+            .map(|l| {
+                l.iter()
+                    .filter(|t| canonical_axis_slug(&t.axis_id) == axis_slug)
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        if trials.len() < 3 {
+            return Ok(AblationReport {
+                axis: axis_slug,
+                trials: trials.len(),
+                indexes: Vec::new(),
+                variants: Vec::new(),
+            });
+        }
+
+        let pan_stores = pan.refresh_stores(15);
+        let Some(best_set) = pan_stores
+            .iter()
+            .map(|st| pan.active_indexes_for_store(st))
+            .max_by_key(|v| v.len())
+            .filter(|v| !v.is_empty())
+        else {
+            return Ok(AblationReport {
+                axis: axis_slug,
+                trials: trials.len(),
+                indexes: Vec::new(),
+                variants: Vec::new(),
+            });
+        };
+
+        let needed_index_names: Vec<String> = best_set.iter().map(|(n, _)| n.clone()).collect();
+        let mut trial_iris: Vec<String> = Vec::new();
+        for t in &trials {
+            for c in &t.candidates {
+                trial_iris.push(c.image_id.clone());
+            }
+        }
+        let vectors_by_index = pan.fetch_multi_index_vectors(&needed_index_names, &trial_iris);
+
+        let specs: Vec<crate::probe::ProbeIndexSpec> = best_set
+            .iter()
+            .filter_map(|(name, dim)| {
+                let resolved_dim = if *dim > 0 {
+                    *dim
+                } else {
+                    vectors_by_index
+                        .get(name)
+                        .and_then(|m| m.values().next().map(|v| v.len()))
+                        .unwrap_or(0)
+                };
+                (resolved_dim > 0).then(|| crate::probe::ProbeIndexSpec {
+                    index: name.clone(),
+                    dim: resolved_dim,
+                    l2_lambda: pan.l2_lambda_for(name),
+                    optional: pan.is_optional(name),
+                    raw: pan.is_raw(name),
+                })
+            })
+            .collect();
+
+        let base_cfg = pan.consensus().clone();
+        let make_cfg = |enabled: bool,
+                        core_dim: usize,
+                        shell_dim: usize,
+                        latency: bool,
+                        both_shells: bool|
+         -> crate::consensus::ConsensusConfig {
+            let mut c = base_cfg.clone();
+            c.enabled = enabled;
+            c.core_dim = core_dim;
+            c.shell_dino_residual_dim = shell_dim;
+            c.latency_weighting = latency;
+            // Use 50 permutation draws inside ablation sweeps to keep latency low
+            // while preserving the p < 0.05 alignment gate (min p = 1/51 ≈ 0.0196).
+            c.rotation_null_draws = 50;
+            if both_shells {
+                for sp in &mut c.spokes {
+                    sp.role = crate::consensus::SpokeRole::CoreAndShell;
+                }
+            }
+            c
+        };
+
+        let suite: Vec<(&str, crate::consensus::ConsensusConfig)> = vec![
+            ("unit-block-v2", make_cfg(false, 128, 128, false, false)),
+            ("unit-block-v2+latency", make_cfg(false, 128, 128, true, false)),
+            ("consensus-128-128", make_cfg(true, 128, 128, false, false)),
+            (
+                "consensus-128-128+latency",
+                make_cfg(true, 128, 128, true, false),
+            ),
+            ("consensus-128-0-core-only", make_cfg(true, 128, 0, false, false)),
+            ("consensus-64-64", make_cfg(true, 64, 64, false, false)),
+            ("consensus-32-32", make_cfg(true, 32, 32, false, false)),
+            ("consensus-256-128", make_cfg(true, 256, 128, false, false)),
+            (
+                "consensus-128-128-both-shells",
+                make_cfg(true, 128, 128, false, true),
+            ),
+        ];
+
+        let ts = now();
+        let mut variants = Vec::with_capacity(suite.len());
+        for (name, cfg) in suite {
+            if let Some(probe) = crate::probe::TrainedProbe::fit_multi_index_with_consensus(
+                &specs,
+                &vectors_by_index,
+                &trials,
+                ts,
+                Some(&cfg),
+            ) {
+                let diag = probe.consensus_diagnostics();
+                variants.push(AblationVariantResult {
+                    variant: name.to_string(),
+                    scaling_version: probe.scaling_version().to_string(),
+                    cv_accuracy: probe.cv_accuracy(),
+                    cv_pairs: probe.cv_pairs(),
+                    core_dim: diag.map(|d| d.core_dim).unwrap_or(0),
+                    shell_dim: diag.map(|d| d.shell_dim).unwrap_or(0),
+                    anchors_used: diag.map(|d| d.anchors_used).unwrap_or(0),
+                    mean_anchor_cosine: diag.map(|d| d.mean_anchor_cosine),
+                    holdout_cosine: diag.map(|d| d.holdout_cosine),
+                });
+            }
+        }
+
+        Ok(AblationReport {
+            axis: axis_slug,
+            trials: trials.len(),
+            indexes: needed_index_names,
+            variants,
         })
     }
 
