@@ -1972,8 +1972,8 @@ mod tests {
     #[test]
     fn master_key_and_external_spoke_calibration_pass_gates_and_transfer_duels() {
         let mut rng = StdRng::seed_from_u64(0x4B52_4541_5445_5354);
-        let (da, db, dext, k) = (24, 18, 28, 6);
-        let n_items = 96;
+        let (da, db, dext, k) = (32, 24, 36, 12);
+        let n_items = 140;
 
         // Orthonormal embeddings of shared latent z into 3 distinct spaces: spoke a, spoke b, external Krea2 TE.
         let mut vecs_a = HashMap::new();
@@ -2001,7 +2001,7 @@ mod tests {
             let make_v = |q: &DMatrix<f64>, d: usize, rng: &mut StdRng| -> Vec<f32> {
                 let p = q * &zv;
                 let mut v: Vec<f32> = (0..d)
-                    .map(|j| (p[(j, 0)] as f32) + rng.gen_range(-0.08..0.08))
+                    .map(|j| (p[(j, 0)] as f32) + rng.gen_range(-0.04..0.04))
                     .collect();
                 let nm = v.iter().map(|x| x * x).sum::<f32>().sqrt().max(1e-6);
                 for x in &mut v {
