@@ -1024,7 +1024,16 @@ async fn post_trial(
         .author
         .or_else(|| seen.0.as_ref().map(|c| c.subject.clone()))
         .unwrap_or_else(|| ps.name.clone());
-    let is_afk = body.decision_milliseconds.is_some_and(|ms| ms > 30_000);
+    // Human UI judges use a 30s AFK cutoff; substrate-qualified agent judges
+    // (`<name>-on-<substrate>`) routinely take 30s-5m per tool+vision turn.
+    let afk_threshold_ms = if crate::store::parse_substrate_store_name(&ps.name).is_some() {
+        600_000
+    } else {
+        30_000
+    };
+    let is_afk = body
+        .decision_milliseconds
+        .is_some_and(|ms| ms > afk_threshold_ms);
     let record = TrialRecord {
         id: new_id(),
         axis_id: body.axis_id,
