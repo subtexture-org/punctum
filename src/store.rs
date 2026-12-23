@@ -107,6 +107,36 @@ pub struct AblationReport {
     pub variants: Vec<AblationVariantResult>,
 }
 
+#[derive(Clone, Debug, serde::Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct Krea2TapCalibrationEntry {
+    pub tap_index: usize,
+    pub layer_index: usize,
+    pub report: crate::consensus::ExternalSpokeCalibrationReport,
+}
+
+#[derive(Clone, Debug, serde::Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct Krea2LiveCalibrationReport {
+    pub axis: String,
+    pub text_source: String,
+    pub pool: String,
+    pub anchors_considered: usize,
+    pub anchors_with_text: usize,
+    pub batches_encoded: usize,
+    pub elapsed_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub best_tap_index: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub best_layer_index: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub best_holdout_cosine: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub best_prompt_duel_accuracy: Option<f64>,
+    pub multi_tap_steer_map_json: String,
+    pub taps: Vec<Krea2TapCalibrationEntry>,
+}
+
 pub fn next_rescore_at_trial(count: usize) -> usize {
     if count < 3 {
         3
@@ -2163,6 +2193,163 @@ impl PunctumStore {
             pan.consensus().rotation_null_draws.max(1000),
         )
         .map_err(|e| anyhow::anyhow!("{e}"))
+    }
+
+    /// End-to-end Krea2 `Qwen3-VL-4B` spoke calibration: fetches anchor texts internally
+    /// from `pand` using `punctumd`'s service token, encodes them in batches via a Krea2
+    /// `POST /sdapi/v1/punctum-encode` endpoint, calibrates every requested tap layer
+    /// against `M_core`, and returns multi-tap validation metrics + steering vectors.
+    #[allow(clippy::too_many_arguments)]
+    pub fn calibrate_krea2_live_via_pan(
+        &self,
+        pan: &crate::vectors::PanClient,
+        axis: &str,
+        encode_url: &str,
+        caller_authorization: Option<&str>,
+        taps: &[usize],
+        pool: &str,
+        text_source: &str,
+        max_anchors: usize,
+        batch_size: usize,
+        rank: usize,
+    ) -> anyhow::Result<Krea2LiveCalibrationReport> {
+        let t0 = std::time::Instant::now();
+        let axis_slug = canonical_axis_slug(axis);
+        let candidate_iris = self.anchor_ids_for_axis(&axis_slug, max_anchors);
+        if candidate_iris.len() < 32 {
+            anyhow::bail!(
+                "only {} judged anchors on axis '{axis_slug}' (need at least 32)",
+                candidate_iris.len()
+            );
+        }
+
+        let texts_map = pan.fetch_image_texts(&candidate_iris, text_source);
+        let pairs: Vec<(String, String)> = candidate_iris
+            .iter()
+            .filter_map(|iri| texts_map.get(iri).map(|txt| (iri.clone(), txt.clone())))
+            .collect();
+        if pairs.len() < 32 {
+            anyhow::bail!(
+                "only {} anchors had text for source '{text_source}' (need at least 32)",
+                pairs.len()
+            );
+        }
+
+        let client = reqwest::blocking::Client::builder()
+            .timeout(std::time::Duration::from_secs(180))
+            .build()?;
+
+        let eff_batch = batch_size.clamp(1, 64);
+        let mut by_tap: HashMap<usize, Vec<(String, Vec<f32>)>> = HashMap::new();
+        let mut tap_layers: HashMap<usize, usize> = HashMap::new();
+        let mut batches_encoded = 0_usize;
+
+        for chunk in pairs.chunks(eff_batch) {
+            let prompts: Vec<&str> = chunk.iter().map(|(_, p)| p.as_str()).collect();
+            let body = serde_json::json!({
+                "prompts": prompts,
+                "taps": taps,
+                "pool": pool,
+            });
+            let mut req = client.post(encode_url).json(&body);
+            if let Some(auth) = caller_authorization {
+                req = req.header("Authorization", auth);
+            }
+            let resp = req
+                .send()
+                .map_err(|e| anyhow::anyhow!("encode request failed at batch {batches_encoded}: {e}"))?;
+            if !resp.status().is_success() {
+                let status = resp.status();
+                let txt = resp.text().unwrap_or_default();
+                anyhow::bail!("encode endpoint returned {status}: {txt}");
+            }
+            let payload: serde_json::Value = resp.json()?;
+            if let Some(tl) = payload.get("tapLayers").and_then(|v| v.as_object()) {
+                for (k, v) in tl {
+                    if let (Ok(ti), Some(li)) = (k.parse::<usize>(), v.as_u64()) {
+                        tap_layers.insert(ti, li as usize);
+                    }
+                }
+            }
+            let Some(vbt) = payload.get("vectorsByTap").and_then(|v| v.as_object()) else {
+                anyhow::bail!("encode response missing vectorsByTap");
+            };
+            for &ti in taps {
+                let key = ti.to_string();
+                let Some(arr) = vbt.get(&key).and_then(|v| v.as_array()) else {
+                    anyhow::bail!("encode response missing tap {ti}");
+                };
+                if arr.len() != chunk.len() {
+                    anyhow::bail!(
+                        "encode tap {ti} returned {} vectors for {} prompts",
+                        arr.len(),
+                        chunk.len()
+                    );
+                }
+                let entry = by_tap.entry(ti).or_default();
+                for ((iri, _), b64_val) in chunk.iter().zip(arr.iter()) {
+                    let b64 = b64_val
+                        .as_str()
+                        .ok_or_else(|| anyhow::anyhow!("non-string vector in tap {ti}"))?;
+                    let vec_f32 = crate::consensus::decode_f16le_b64(b64)
+                        .map_err(|e| anyhow::anyhow!("tap {ti} decode error: {e}"))?;
+                    entry.push((iri.clone(), vec_f32));
+                }
+            }
+            batches_encoded += 1;
+        }
+
+        let mut tap_reports: Vec<Krea2TapCalibrationEntry> = Vec::with_capacity(taps.len());
+        let mut steer_map: serde_json::Map<String, serde_json::Value> = serde_json::Map::new();
+        for &ti in taps {
+            let layer_idx = tap_layers.get(&ti).copied().unwrap_or(ti);
+            let spoke_name = format!("krea2-qwen3vl-4b-t{ti}-l{layer_idx}");
+            let anchors = by_tap.remove(&ti).unwrap_or_default();
+            let report = self.calibrate_external_spoke_via_pan(
+                pan,
+                &axis_slug,
+                &spoke_name,
+                rank,
+                &anchors,
+            )?;
+            if report.passed_gate {
+                steer_map.insert(
+                    ti.to_string(),
+                    serde_json::Value::String(report.steer_vector_f16_base64.clone()),
+                );
+            }
+            tap_reports.push(Krea2TapCalibrationEntry {
+                tap_index: ti,
+                layer_index: layer_idx,
+                report,
+            });
+        }
+
+        let best = tap_reports
+            .iter()
+            .filter(|e| e.report.passed_gate)
+            .max_by(|a, b| {
+                a.report
+                    .holdout_cosine
+                    .partial_cmp(&b.report.holdout_cosine)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+
+        Ok(Krea2LiveCalibrationReport {
+            axis: axis_slug,
+            text_source: text_source.to_string(),
+            pool: pool.to_string(),
+            anchors_considered: candidate_iris.len(),
+            anchors_with_text: pairs.len(),
+            batches_encoded,
+            elapsed_ms: t0.elapsed().as_millis() as u64,
+            best_tap_index: best.map(|b| b.tap_index),
+            best_layer_index: best.map(|b| b.layer_index),
+            best_holdout_cosine: best.map(|b| b.report.holdout_cosine),
+            best_prompt_duel_accuracy: best.and_then(|b| b.report.prompt_duel_accuracy),
+            multi_tap_steer_map_json: serde_json::Value::Object(steer_map).to_string(),
+            taps: tap_reports,
+        })
     }
 
     /// Resolve a full Pan IRI, `{org}/{store}/{id}` shorthand, or bare `<id>` into

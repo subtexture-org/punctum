@@ -296,7 +296,7 @@ fn validate_axis(ps: &PunctumStore, raw: Option<&str>) -> Result<String, Respons
         title = "punctumd",
         description = "Punctum — standalone non-verbal preference engine for Subtexture. Rapid 1-up/2-up/4-up choice trials, feature-space gray-zone discovery, cross-squaddie dual-baseline scoring (`globalScore` + `storePercentile`), and non-blocking forward prompt advice."
     ),
-    paths(health, whoami, list_stores, get_axes, get_status, get_consensus, get_ablation, get_master_key, get_anchors, post_krea2_calibrate, post_rescore, get_queue, post_trial, post_reject, get_wins, get_attribution, post_attribution, post_score_text, advise, sparql_get, sparql_post),
+    paths(health, whoami, list_stores, get_axes, get_status, get_consensus, get_ablation, get_master_key, get_anchors, post_krea2_calibrate, post_krea2_calibrate_live, post_rescore, get_queue, post_trial, post_reject, get_wins, get_attribution, post_attribution, post_score_text, advise, sparql_get, sparql_post),
     components(schemas(
         ErrorBody,
         AxesResponse,
@@ -309,9 +309,12 @@ fn validate_axis(ps: &PunctumStore, raw: Option<&str>) -> Result<String, Respons
         crate::consensus::ExternalSpokeCalibrationReport,
         crate::store::AblationVariantResult,
         crate::store::AblationReport,
+        crate::store::Krea2TapCalibrationEntry,
+        crate::store::Krea2LiveCalibrationReport,
         AnchorsResponse,
         ExternalAnchorInput,
         Krea2CalibrateRequest,
+        Krea2CalibrateLiveRequest,
         crate::store::WinsResponse,
         crate::store::WinRow,
         crate::store::DefeatedCandidate,
@@ -365,6 +368,10 @@ pub fn router(app: Shared) -> Router {
             "/punctum/{org}/{store}/krea2/calibrate",
             post(post_krea2_calibrate)
                 .layer(axum::extract::DefaultBodyLimit::max(64 * 1024 * 1024)),
+        )
+        .route(
+            "/punctum/{org}/{store}/krea2/calibrate-live",
+            post(post_krea2_calibrate_live),
         )
         .route("/punctum/{org}/{store}/rescore", post(post_rescore))
         .route("/punctum/{org}/{store}/queue", get(get_queue))
@@ -1322,6 +1329,27 @@ struct Krea2CalibrateRequest {
     anchors: Vec<ExternalAnchorInput>,
 }
 
+#[derive(Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+struct Krea2CalibrateLiveRequest {
+    #[serde(default)]
+    axis: Option<String>,
+    #[serde(default)]
+    encode_url: Option<String>,
+    #[serde(default)]
+    taps: Option<Vec<usize>>,
+    #[serde(default)]
+    pool: Option<String>,
+    #[serde(default)]
+    text_source: Option<String>,
+    #[serde(default)]
+    max_anchors: Option<usize>,
+    #[serde(default)]
+    batch_size: Option<usize>,
+    #[serde(default)]
+    rank: Option<usize>,
+}
+
 #[utoipa::path(
     get,
     path = "/punctum/{org}/{store}/master-key",
@@ -1440,6 +1468,75 @@ async fn post_krea2_calibrate(
     let pan = Arc::clone(&app.pan);
     let res = tokio::task::spawn_blocking(move || {
         ps.calibrate_external_spoke_via_pan(&pan, &axis, &spoke_name, rank, &decoded)
+    })
+    .await;
+    match res {
+        Ok(Ok(report)) => Json(report).into_response(),
+        Ok(Err(e)) => error(StatusCode::BAD_REQUEST, e),
+        Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+#[utoipa::path(
+    post,
+    path = "/punctum/{org}/{store}/krea2/calibrate-live",
+    tag = "attribution",
+    params(
+        ("org" = String, Path, description = "judge org"),
+        ("store" = String, Path, description = "judge store"),
+    ),
+    request_body = Krea2CalibrateLiveRequest,
+    description = "End-to-end live Krea2 spoke calibration: fetches anchor texts from Pan internally, batches encoding through a Krea2 /sdapi/v1/punctum-encode endpoint, and returns multi-tap validation + steering vectors.",
+    responses((status = 200, body = crate::store::Krea2LiveCalibrationReport), (status = 400, body = ErrorBody), (status = 404, body = ErrorBody))
+)]
+async fn post_krea2_calibrate_live(
+    State(app): State<Shared>,
+    Path(id): Path<(String, String)>,
+    headers: axum::http::HeaderMap,
+    Json(req): Json<Krea2CalibrateLiveRequest>,
+) -> Response {
+    let ps = match find_store(&app, &id) {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    let axis = match validate_axis(&ps, req.axis.as_deref()) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    let encode_url = req
+        .encode_url
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "http://127.0.0.1:7407/forge-neo/sdapi/v1/punctum-encode".to_string());
+    let taps = req
+        .taps
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| vec![7, 8, 9, 10]);
+    let pool = req.pool.unwrap_or_else(|| "mean".to_string());
+    let text_source = req
+        .text_source
+        .unwrap_or_else(|| "prompt_or_caption".to_string());
+    let max_anchors = req.max_anchors.unwrap_or(1500).clamp(64, 3000);
+    let batch_size = req.batch_size.unwrap_or(32).clamp(1, 64);
+    let rank = req.rank.unwrap_or(8).clamp(1, 12);
+    let caller_auth = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .map(String::from);
+
+    let pan = Arc::clone(&app.pan);
+    let res = tokio::task::spawn_blocking(move || {
+        ps.calibrate_krea2_live_via_pan(
+            &pan,
+            &axis,
+            &encode_url,
+            caller_auth.as_deref(),
+            &taps,
+            &pool,
+            &text_source,
+            max_anchors,
+            batch_size,
+            rank,
+        )
     })
     .await;
     match res {

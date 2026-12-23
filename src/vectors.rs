@@ -726,6 +726,108 @@ impl PanClient {
         out
     }
 
+    /// Fetch image text descriptions (`pan:renderPrompt`, `pan:longCaption`, `pan:shortCaption`)
+    /// from `pand` SPARQL using `punctumd`'s service token. Never exposes raw text to callers;
+    /// used internally for conditioning-spoke calibration against `M_core`.
+    pub fn fetch_image_texts(
+        &self,
+        iris: &[String],
+        text_source: &str,
+    ) -> HashMap<String, String> {
+        let mut by_store: HashMap<(String, String), Vec<String>> = HashMap::new();
+        for iri in iris {
+            if let Some((org, store, id)) = parse_pan_image_iri(iri) {
+                let canon = canonical_image_iri(&org, &store, &id);
+                by_store.entry((org, store)).or_default().push(canon);
+            }
+        }
+
+        let mut out: HashMap<String, String> = HashMap::new();
+        for ((org, store), mut store_iris) in by_store {
+            store_iris.sort();
+            store_iris.dedup();
+            let url = format!("{}/pan/{org}/{store}/sparql", self.pan_url);
+            for chunk in store_iris.chunks(80) {
+                let values: String = chunk
+                    .iter()
+                    .map(|iri| format!("<{iri}>"))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let query = format!(
+                    "PREFIX pan: <https://subtexture.org/ontology/pan/>\n\
+                     SELECT ?img ?rp ?lc ?sc WHERE {{\n\
+                       VALUES ?img {{ {values} }}\n\
+                       GRAPH ?g {{\n\
+                         ?img a pan:Image .\n\
+                         OPTIONAL {{ ?img pan:renderPrompt ?rp }}\n\
+                         OPTIONAL {{ ?img pan:longCaption ?lc }}\n\
+                         OPTIONAL {{ ?img pan:shortCaption ?sc }}\n\
+                       }}\n\
+                     }}"
+                );
+                let Ok(resp) = self.send_with_service_token(|c| {
+                    c.post(&url)
+                        .timeout(Duration::from_secs(30))
+                        .header("Content-Type", "application/sparql-query")
+                        .header("Accept", "application/sparql-results+json")
+                        .body(query.clone())
+                }) else {
+                    continue;
+                };
+                if !resp.status().is_success() {
+                    continue;
+                }
+                let Ok(val) = resp.json::<serde_json::Value>() else {
+                    continue;
+                };
+                let Some(bindings) = val
+                    .get("results")
+                    .and_then(|r| r.get("bindings"))
+                    .and_then(|b| b.as_array())
+                else {
+                    continue;
+                };
+                for row in bindings {
+                    let Some(img) = row
+                        .get("img")
+                        .and_then(|v| v.get("value"))
+                        .and_then(|v| v.as_str())
+                    else {
+                        continue;
+                    };
+                    let rp = row
+                        .get("rp")
+                        .and_then(|v| v.get("value"))
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    let lc = row
+                        .get("lc")
+                        .and_then(|v| v.get("value"))
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    let sc = row
+                        .get("sc")
+                        .and_then(|v| v.get("value"))
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+
+                    let chosen = match text_source {
+                        "prompt_only" => rp,
+                        "caption_only" => lc.or(sc),
+                        _ => rp.or(lc).or(sc),
+                    };
+                    if let Some(txt) = chosen {
+                        out.entry(img.to_string()).or_insert_with(|| txt.to_string());
+                    }
+                }
+            }
+        }
+        out
+    }
+
     /// Score all non-rejected images in one Pan store in-place via `POST /pan/{org}/{store}/score`.
     pub fn score_store(
         &self,
