@@ -342,9 +342,33 @@ fn read_repo_access_meta(root: &Path) -> RepoAccessMeta {
     }
 }
 
+fn is_safe_slug(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 48
+        && !s.contains("..")
+        && s.bytes().next().is_some_and(|b| b.is_ascii_alphanumeric())
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+/// Split a substrate-qualified judge store name (`<owner>-on-<substrate>`, e.g.
+/// `alice-on-gemini` or `base-on-claude`) into `(owner, substrate)` when both
+/// segments are valid ASCII slugs.
+pub fn parse_substrate_store_name(name: &str) -> Option<(&str, &str)> {
+    let (owner, substrate) = name.split_once("-on-")?;
+    if is_safe_slug(owner) && is_safe_slug(substrate) {
+        Some((owner, substrate))
+    } else {
+        None
+    }
+}
+
 pub struct PunctumStore {
     pub org: String,
     pub name: String,
+    /// Owning store/soul name for `tessera` auth checks (equals `name` for primary stores,
+    /// or `<squaddie>` for `<squaddie>-on-<substrate>` judge profiles).
+    pub auth_owner: String,
     pub base: String,
     pub root: PathBuf,
     pub genesis: Option<String>,
@@ -366,10 +390,34 @@ pub struct PunctumStore {
 impl PunctumStore {
     /// Open or initialize `<root>/.punctum/_ignore/` for `(org, name)`.
     pub fn open(org: impl Into<String>, name: impl Into<String>, root: &Path) -> anyhow::Result<Self> {
+        let name = name.into();
+        let data_dir = root.join(".punctum/_ignore");
+        Self::open_with_dirs(org, name.clone(), name, root, data_dir)
+    }
+
+    /// Open or initialize a substrate-qualified judge store (`<owner>-on-<substrate>` or
+    /// `base-on-<substrate>`) at an explicit `data_dir` while checking ownership against `auth_owner`.
+    pub fn open_substrate(
+        org: impl Into<String>,
+        name: impl Into<String>,
+        auth_owner: impl Into<String>,
+        owner_root: &Path,
+        data_dir: PathBuf,
+    ) -> anyhow::Result<Self> {
+        Self::open_with_dirs(org, name, auth_owner, owner_root, data_dir)
+    }
+
+    fn open_with_dirs(
+        org: impl Into<String>,
+        name: impl Into<String>,
+        auth_owner: impl Into<String>,
+        root: &Path,
+        data_dir: PathBuf,
+    ) -> anyhow::Result<Self> {
         let org = org.into();
         let name = name.into();
+        let auth_owner = auth_owner.into();
         let base = format!("https://subtexture.org/{org}/{name}/");
-        let data_dir = root.join(".punctum/_ignore");
         let oxi_dir = data_dir.join("oxigraph");
         let trials_dir = data_dir.join("trials");
         let models_dir = data_dir.join("models");
@@ -380,7 +428,7 @@ impl PunctumStore {
         let store = Store::open(&oxi_dir)?;
         let trials_graph = NamedNode::new(format!("{base}punctum/NamedGraph/trials"))?;
         let landscape_graph = NamedNode::new(format!("{base}punctum/NamedGraph/landscape"))?;
-        let soul_iri = NamedNode::new(format!("{base}soul/Soul/{name}"))?;
+        let soul_iri = NamedNode::new(format!("https://subtexture.org/{org}/{auth_owner}/soul/Soul/{auth_owner}"))?;
 
         let rdf_type = NamedNode::new("http://www.w3.org/1999/02/22-rdf-syntax-ns#type")?;
         let ng_class = NamedNode::new(format!("{PUNCTUM_NS}NamedGraph"))?;
@@ -587,6 +635,7 @@ impl PunctumStore {
         Ok(Self {
             org,
             name,
+            auth_owner,
             base,
             root: root.to_path_buf(),
             genesis: repo_meta.genesis,
@@ -608,10 +657,11 @@ impl PunctumStore {
 
     /// Canonical [`tessera::StoreIdentity`] for ownership and write gates.
     pub fn store_identity(&self) -> tessera::StoreIdentity<'_> {
-        tessera::StoreIdentity::new(&self.org, &self.name).with_genesis(self.genesis.as_deref())
+        tessera::StoreIdentity::new(&self.org, &self.auth_owner)
+            .with_genesis(self.genesis.as_deref())
     }
 
-    /// Owning Soul IRI (`https://subtexture.org/{org}/{name}/soul/Soul/{name}`), or
+    /// Owning Soul IRI (`https://subtexture.org/{org}/{auth_owner}/soul/Soul/{auth_owner}`), or
     /// `None` for an ownerless standalone `default/default` store.
     pub fn owner_soul_iri(&self) -> Option<String> {
         if self.org == "default"
@@ -620,7 +670,10 @@ impl PunctumStore {
         {
             return None;
         }
-        Some(format!("{}soul/Soul/{}", self.base, self.name))
+        Some(format!(
+            "https://subtexture.org/{}/{}/soul/Soul/{}",
+            self.org, self.auth_owner, self.auth_owner
+        ))
     }
 
     /// Non-data ACL descriptors (`graphs[]`) for `GET /punctum/stores` and
