@@ -344,6 +344,41 @@ fn active_duel_path(org: &str, judge: &str) -> PathBuf {
     punctum::state_dir().join(format!("active-duel-{}.json", sanitize_slug(org, judge)))
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BufferedSlate {
+    #[serde(default)]
+    sampling_strategy: Option<String>,
+    candidates: Vec<ActiveCandidate>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SlateBuffer {
+    axis: String,
+    #[serde(default)]
+    pan_store: Option<String>,
+    #[serde(default)]
+    set_id: Option<String>,
+    slates: VecDeque<BufferedSlate>,
+}
+
+fn queue_buffer_path(org: &str, judge: &str) -> PathBuf {
+    punctum::state_dir().join(format!("queue-{}.json", sanitize_slug(org, judge)))
+}
+
+fn load_queue_buffer(org: &str, judge: &str) -> Option<SlateBuffer> {
+    let text = fs::read_to_string(queue_buffer_path(org, judge)).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+fn save_queue_buffer(org: &str, judge: &str, buf: &SlateBuffer) {
+    let _ = fs::create_dir_all(punctum::state_dir());
+    if let Ok(text) = serde_json::to_string_pretty(buf) {
+        let _ = fs::write(queue_buffer_path(org, judge), text);
+    }
+}
+
 fn recent_ids_path(org: &str, judge: &str) -> PathBuf {
     punctum::state_dir().join(format!("recent-{}.json", sanitize_slug(org, judge)))
 }
@@ -573,75 +608,111 @@ fn cmd_next(args: &[String]) -> Result<(), String> {
         .unwrap_or("")
         .to_string();
 
-    let recent = load_recent(&org, &judge);
-    let mut query: Vec<(String, String)> = vec![
-        ("format".into(), "duel".into()),
-        ("limit".into(), "1".into()),
-        ("axis".into(), opts.axis.clone()),
-    ];
-    if let Some(ref ps) = opts.pan_store {
-        query.push(("panStore".into(), ps.clone()));
-    }
-    if let Some(ref set_id) = opts.set_id {
-        query.push(("setId".into(), set_id.clone()));
-    }
-    if !recent.is_empty() {
-        let joined: Vec<&str> = recent.iter().map(String::as_str).collect();
-        query.push(("excludeIds".into(), joined.join(",")));
-    }
+    // Pop from MMR-diversified local 10-slate buffer when it matches axis/scope; otherwise refill.
+    let mut buf = load_queue_buffer(&org, &judge).filter(|b| {
+        b.axis == opts.axis && b.pan_store == opts.pan_store && b.set_id == opts.set_id
+    });
+    let next_slate = buf.as_mut().and_then(|b| b.slates.pop_front());
+    let chosen_slate = if let Some(s) = next_slate {
+        if let Some(ref b) = buf {
+            save_queue_buffer(&org, &judge, b);
+        }
+        s
+    } else {
+        let recent = load_recent(&org, &judge);
+        let mut query: Vec<(String, String)> = vec![
+            ("format".into(), "duel".into()),
+            ("limit".into(), "10".into()),
+            ("axis".into(), opts.axis.clone()),
+        ];
+        if let Some(ref ps) = opts.pan_store {
+            query.push(("panStore".into(), ps.clone()));
+        }
+        if let Some(ref set_id) = opts.set_id {
+            query.push(("setId".into(), set_id.clone()));
+        }
+        if !recent.is_empty() {
+            let joined: Vec<&str> = recent.iter().map(String::as_str).collect();
+            query.push(("excludeIds".into(), joined.join(",")));
+        }
 
-    let q_url = format!("{punctum_base}/punctum/{org}/{judge}/queue");
-    let q_resp = client
-        .get(&q_url)
-        .query(&query)
-        .bearer_auth(&token)
-        .send()
-        .map_err(|e| format!("punctumd /queue failed: {e}"))?;
-    if !q_resp.status().is_success() {
-        let code = q_resp.status();
-        let body = q_resp.text().unwrap_or_default();
-        return Err(format!("GET {q_url} returned {code}: {body}"));
-    }
-    let q_val: Value = q_resp.json().map_err(|e| e.to_string())?;
-    let slate = q_val
-        .get("slates")
-        .and_then(|v| v.as_array())
-        .and_then(|arr| arr.first())
-        .ok_or("punctumd returned no duel slates")?;
-    let cands_arr = slate
-        .get("candidates")
-        .and_then(|v| v.as_array())
-        .ok_or("slate missing candidates")?;
-    if cands_arr.len() < 2 {
-        return Err(format!("expected 2 duel candidates, got {}", cands_arr.len()));
-    }
-
-    let mut candidates = Vec::with_capacity(2);
-    for (idx, c) in cands_arr.iter().take(2).enumerate() {
-        let image_id = c
-            .get("imageId")
-            .and_then(|v| v.as_str())
-            .ok_or("candidate missing imageId")?
-            .to_string();
-        let media_id = image_id
-            .trim_end_matches('/')
-            .rsplit('/')
-            .next()
-            .unwrap_or(&image_id)
-            .to_string();
-        let slot_index = c
-            .get("slotIndex")
-            .and_then(|v| v.as_u64())
-            .map(|n| n as usize)
-            .unwrap_or(idx);
-        let prior_score = c.get("priorScore").and_then(|v| v.as_f64());
-        candidates.push(ActiveCandidate {
-            image_id,
-            media_id,
-            slot_index,
-            prior_score,
-        });
-    }
+        let q_url = format!("{punctum_base}/punctum/{org}/{judge}/queue");
+        let q_resp = client
+            .get(&q_url)
+            .query(&query)
+            .bearer_auth(&token)
+            .send()
+            .map_err(|e| format!("punctumd /queue failed: {e}"))?;
+        if !q_resp.status().is_success() {
+            let code = q_resp.status();
+            let body = q_resp.text().unwrap_or_default();
+            return Err(format!("GET {q_url} returned {code}: {body}"));
+        }
+        let q_val: Value = q_resp.json().map_err(|e| e.to_string())?;
+        let slates_arr = q_val
+            .get("slates")
+            .and_then(|v| v.as_array())
+            .ok_or("punctumd returned no duel slates")?;
+        let mut parsed: VecDeque<BufferedSlate> = VecDeque::new();
+        for slate in slates_arr {
+            let Some(cands_arr) = slate.get("candidates").and_then(|v| v.as_array()) else {
+                continue;
+            };
+            if cands_arr.len() < 2 {
+                continue;
+            }
+            let mut candidates = Vec::with_capacity(2);
+            let mut ok = true;
+            for (idx, c) in cands_arr.iter().take(2).enumerate() {
+                let Some(image_id) = c.get("imageId").and_then(|v| v.as_str()) else {
+                    ok = false;
+                    break;
+                };
+                let media_id = image_id
+                    .trim_end_matches('/')
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or(image_id)
+                    .to_string();
+                let slot_index = c
+                    .get("slotIndex")
+                    .and_then(|v| v.as_u64())
+                    .map(|n| n as usize)
+                    .unwrap_or(idx);
+                let prior_score = c.get("priorScore").and_then(|v| v.as_f64());
+                candidates.push(ActiveCandidate {
+                    image_id: image_id.to_string(),
+                    media_id,
+                    slot_index,
+                    prior_score,
+                });
+            }
+            if ok && candidates.len() == 2 {
+                parsed.push_back(BufferedSlate {
+                    sampling_strategy: slate
+                        .get("samplingStrategy")
+                        .and_then(|v| v.as_str())
+                        .map(String::from),
+                    candidates,
+                });
+            }
+        }
+        let first = parsed
+            .pop_front()
+            .ok_or("punctumd returned no valid 2-up duel slates")?;
+        save_queue_buffer(
+            &org,
+            &judge,
+            &SlateBuffer {
+                axis: opts.axis.clone(),
+                pan_store: opts.pan_store.clone(),
+                set_id: opts.set_id.clone(),
+                slates: parsed,
+            },
+        );
+        first
+    };
+    let candidates = chosen_slate.candidates;
 
     let bytes_a = fetch_thumbnail(&client, &cfg.pan_url, &candidates[0].media_id, &token)?;
     let bytes_b = fetch_thumbnail(&client, &cfg.pan_url, &candidates[1].media_id, &token)?;
@@ -657,10 +728,7 @@ fn cmd_next(args: &[String]) -> Result<(), String> {
         axis: opts.axis.clone(),
         axis_title: axis_title.clone(),
         axis_prompt: axis_prompt.clone(),
-        sampling_strategy: slate
-            .get("samplingStrategy")
-            .and_then(|v| v.as_str())
-            .map(String::from),
+        sampling_strategy: chosen_slate.sampling_strategy,
         candidates,
         started_at_ms: now_epoch_ms(),
         image_path: out_path.display().to_string(),

@@ -37,7 +37,8 @@ const DEFAULT_L2_LAMBDA: f32 = 0.08;
 const TRAIN_EPOCHS: usize = 45;
 const TRAIN_LR: f32 = 0.25;
 const MMR_GAMMA: f64 = 0.4;
-const MIN_COSINE_DISTANCE: f32 = 0.04;
+const MIN_COSINE_DISTANCE: f32 = 0.12;
+const HARD_DEDUP_COSINE_DISTANCE: f32 = 0.005;
 /// Equalizes expected L2 block energy (`||z_m||_2 ~ BLOCK_NORM_SCALE`) across
 /// unit-norm L2 embeddings (`qwen3-vl`, `dinov3`) and standardized `raw` feature
 /// channels (`1 / sqrt(dim)`), preventing high-dimensional raw channels from
@@ -2032,9 +2033,23 @@ pub fn sample_queue_from_shortlist(
     confirm_pool.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
     explore_pool.shuffle(&mut rng);
 
-    let n_gray = if has_model { (limit * 60 + 50) / 100 } else { 0 };
-    let n_confirm = if has_model { (limit * 20 + 50) / 100 } else { 0 };
-    let n_explore = limit.saturating_sub(n_gray + n_confirm);
+    let (n_gray, n_confirm, n_explore) = if !has_model {
+        (0, 0, limit)
+    } else if limit == 1 {
+        let roll: u32 = rng.gen_range(0..100);
+        if roll < 60 {
+            (1, 0, 0)
+        } else if roll < 80 {
+            (0, 1, 0)
+        } else {
+            (0, 0, 1)
+        }
+    } else {
+        let ng = (limit * 60 + 50) / 100;
+        let nc = (limit * 20 + 50) / 100;
+        let ne = limit.saturating_sub(ng + nc);
+        (ng, nc, ne)
+    };
 
     let mut used_in_batch: HashSet<usize> = HashSet::new();
     let mut selected_anchor_vecs: Vec<Vec<f32>> = Vec::new();
@@ -2110,6 +2125,15 @@ pub fn sample_queue_from_shortlist(
                 }
                 if chosen_idxs.contains(&idx) {
                     continue;
+                }
+                if let Some(v) = shortlist.vectors.get(&items[idx].image_iri) {
+                    let is_dup = chosen_vecs
+                        .iter()
+                        .any(|cv| (1.0 - dot(cv, v)) < HARD_DEDUP_COSINE_DISTANCE);
+                    if is_dup {
+                        continue;
+                    }
+                    chosen_vecs.push(v.clone());
                 }
                 used.insert(idx);
                 chosen_idxs.push(idx);
