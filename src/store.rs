@@ -51,6 +51,7 @@ pub const DEFAULT_AXES: &[(&str, &str, &str)] = &[
     ("narrative", "Narrative Quality", "Which has stronger narrative quality?"),
     ("emotional-intensity", "Emotional Intensity", "Which has stronger emotional intensity?"),
     ("arousal", "Arousal", "Which has stronger arousal?"),
+    ("weirdness", "Weirdness", "Which celebrates AI weirdness more?"),
 ];
 
 pub fn canonical_axis_slug(axis_id: &str) -> String {
@@ -446,7 +447,7 @@ impl PunctumStore {
             }
         }
 
-        // Ensure starter axes (`punctum`, `beauty`, `technical`, `emotional`) exist in `<NamedGraph/landscape>`.
+        // Ensure starter axes exist in `<NamedGraph/landscape>`.
         let axis_class = NamedNode::new(format!("{PUNCTUM_NS}Axis"))?;
         let p_id = NamedNode::new(format!("{PUNCTUM_NS}id"))?;
         let p_title = NamedNode::new(format!("{PUNCTUM_NS}title"))?;

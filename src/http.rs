@@ -773,7 +773,7 @@ pub struct QueueParams {
     pub format: TrialFormat,
     #[serde(default = "default_limit")]
     pub limit: usize,
-    /// Axis slug or IRI (`punctum`, `aesthetic`, `technical`, `narrative`, `emotional-intensity`, `arousal`). Defaults to `punctum`.
+    /// Axis slug or IRI (`punctum`, `aesthetic`, `technical`, `narrative`, `emotional-intensity`, `arousal`, `weirdness`). Defaults to `punctum`.
     #[serde(default)]
     pub axis: Option<String>,
     #[serde(default)]
@@ -1111,7 +1111,7 @@ async fn post_reject(
 #[serde(rename_all = "camelCase")]
 #[into_params(parameter_in = Query)]
 pub struct WinsParams {
-    /// Axis slug (`punctum`, `arousal`, `aesthetic`, `narrative`, `emotional-intensity`, `technical`). Defaults to `punctum`.
+    /// Axis slug (`punctum`, `arousal`, `aesthetic`, `narrative`, `emotional-intensity`, `technical`, `weirdness`). Defaults to `punctum`.
     #[serde(default)]
     pub axis: Option<String>,
     /// Optional Pan store filter (`org/store`, e.g. `acme/maker`).
@@ -1179,7 +1179,7 @@ pub struct AttributionParams {
     /// Optional defeated/comparison image IRI, `org/store/id`, or bare image id for duel attribution.
     #[serde(default)]
     pub compare: Option<String>,
-    /// Axis slug (`punctum`, `arousal`, `aesthetic`, `narrative`, `emotional-intensity`, `technical`). Defaults to `punctum`.
+    /// Axis slug (`punctum`, `arousal`, `aesthetic`, `narrative`, `emotional-intensity`, `technical`, `weirdness`). Defaults to `punctum`.
     #[serde(default)]
     pub axis: Option<String>,
     /// Optional Pan store (`org/store`) used when `image` or `compare` is passed as a bare id.
@@ -1642,7 +1642,7 @@ pub struct ScoreTextRequest {
     /// Optional pre-computed primary-index vector (alternative to `text` for offline callers).
     #[serde(default)]
     pub vector: Option<Vec<f32>>,
-    /// Preference axis (`punctum`, `arousal`, `aesthetic`, `narrative`, `emotional-intensity`, `technical`). Defaults to `punctum`.
+    /// Preference axis (`punctum`, `arousal`, `aesthetic`, `narrative`, `emotional-intensity`, `technical`, `weirdness`). Defaults to `punctum`.
     #[serde(default)]
     pub axis: Option<String>,
     /// Optional Pan store scope (`org/store`, e.g. `acme/maker`). Omit to search across Pan's default/all store scope.
