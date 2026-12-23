@@ -322,6 +322,8 @@ pub struct PanClient {
     client: Option<reqwest::blocking::Client>,
     service_token: Arc<ServiceToken>,
     stores_cache: RwLock<(Option<Instant>, Vec<PanStoreMeta>)>,
+    /// Cached set of Pan image IRIs marked `pan:punctumSteered true` across stores.
+    steered_cache: RwLock<(Option<Instant>, std::collections::HashSet<String>)>,
     /// Last observed `(scored, excluded)` counts per `org/store` from unfiltered `POST /score`.
     store_stats: RwLock<HashMap<String, (usize, usize)>>,
 }
@@ -368,6 +370,7 @@ impl PanClient {
             client: Some(client),
             service_token: Arc::new(ServiceToken::punctumd()),
             stores_cache: RwLock::new((None, Vec::new())),
+            steered_cache: RwLock::new((None, std::collections::HashSet::new())),
             store_stats: RwLock::new(HashMap::new()),
         }
     }
@@ -884,6 +887,64 @@ impl PanClient {
             }
         }
         Ok(out)
+    }
+
+    /// Return all Pan image IRIs marked `pan:punctumSteered true` across `stores`,
+    /// cached for `min_interval_secs` so `/queue` stays sub-50ms.
+    pub fn fetch_steered_iris(
+        &self,
+        stores: &[PanStoreMeta],
+        min_interval_secs: u64,
+    ) -> std::collections::HashSet<String> {
+        if let Ok(guard) = self.steered_cache.read() {
+            if let Some(at) = guard.0 {
+                if at.elapsed() < Duration::from_secs(min_interval_secs) {
+                    return guard.1.clone();
+                }
+            }
+        }
+        let query = "PREFIX pan: <https://subtexture.org/ontology/pan/>\n\
+                     SELECT DISTINCT ?img WHERE {\n\
+                       GRAPH ?g { ?img pan:punctumSteered true . }\n\
+                     }";
+        let mut found = std::collections::HashSet::new();
+        for st in stores {
+            let url = format!("{}/pan/{}/{}/sparql", self.pan_url, st.org, st.store);
+            let Ok(resp) = self.send_with_service_token(|c| {
+                c.post(&url)
+                    .timeout(Duration::from_secs(10))
+                    .header("Content-Type", "application/sparql-query")
+                    .header("Accept", "application/sparql-results+json")
+                    .body(query)
+            }) else {
+                continue;
+            };
+            if !resp.status().is_success() {
+                continue;
+            }
+            let Ok(val) = resp.json::<serde_json::Value>() else {
+                continue;
+            };
+            if let Some(bindings) = val
+                .get("results")
+                .and_then(|r| r.get("bindings"))
+                .and_then(|b| b.as_array())
+            {
+                for row in bindings {
+                    if let Some(img) = row
+                        .get("img")
+                        .and_then(|v| v.get("value"))
+                        .and_then(|v| v.as_str())
+                    {
+                        found.insert(img.to_string());
+                    }
+                }
+            }
+        }
+        if let Ok(mut guard) = self.steered_cache.write() {
+            *guard = (Some(Instant::now()), found.clone());
+        }
+        found
     }
 
     /// Score all non-rejected images in one Pan store in-place via `POST /pan/{org}/{store}/score`.

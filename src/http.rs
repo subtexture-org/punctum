@@ -870,6 +870,14 @@ pub struct QueueParams {
     /// already buffered/shown client-side so `pand` excludes them at the source.
     #[serde(default)]
     pub exclude_ids: Option<String>,
+    /// Exclude images marked `pan:punctumSteered true` in Pan so preference duels
+    /// do not train on steered outputs (defaults to `true`).
+    #[serde(default = "default_exclude_steered")]
+    pub exclude_steered: bool,
+}
+
+fn default_exclude_steered() -> bool {
+    true
 }
 
 fn default_format() -> TrialFormat {
@@ -909,6 +917,7 @@ async fn get_queue(
     let set_id = q.set_id.clone();
     let format = q.format;
     let limit = q.limit;
+    let exclude_steered = q.exclude_steered;
     let extra_excludes: Vec<String> = q
         .exclude_ids
         .as_deref()
@@ -929,6 +938,7 @@ async fn get_queue(
             pan_store.as_deref(),
             set_id.as_deref(),
             &extra_excludes,
+            exclude_steered,
         );
         QueueResponse { slates }
     })
@@ -1181,6 +1191,7 @@ async fn post_reject(
                 req.pan_store.as_deref(),
                 req.set_id.as_deref(),
                 std::slice::from_ref(&full_iri),
+                true,
             )
             .into_iter()
             .next()
