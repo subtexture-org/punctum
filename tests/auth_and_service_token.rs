@@ -265,6 +265,8 @@ async fn permissive_vs_enforced_auth_gates_and_stores_redaction() {
         pan_url: "http://127.0.0.1:9".into(),
         port: 0,
         telemetry: Telemetry2h::new(),
+        krea2_bridge: RwLock::new(None),
+        krea2_bridge_path: tmp.path().join("krea2-compass-bridge.json"),
     });
 
     let base_url = spawn_server(punctum::http::router(Arc::clone(&app))).await;

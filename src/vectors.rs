@@ -828,6 +828,64 @@ impl PanClient {
         out
     }
 
+    /// List image IRIs belonging to a Pan `ImageSet` (`org/store/set_id`) via `pand` SPARQL.
+    pub fn fetch_imageset_iris(
+        &self,
+        org: &str,
+        store: &str,
+        set_id: &str,
+        limit: usize,
+    ) -> anyhow::Result<Vec<String>> {
+        let valid_seg = |s: &str| {
+            !s.is_empty()
+                && s.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        };
+        if !valid_seg(org) || !valid_seg(store) || !valid_seg(set_id) {
+            anyhow::bail!("invalid Pan ImageSet spec '{org}/{store}/{set_id}'");
+        }
+        let lim = limit.clamp(1, 2000);
+        let set_iri = format!("https://subtexture.org/{org}/{store}/pan/ImageSet/{set_id}");
+        let query = format!(
+            "PREFIX pan: <https://subtexture.org/ontology/pan/>\n\
+             SELECT DISTINCT ?img WHERE {{\n\
+               GRAPH ?g {{\n\
+                 ?img a pan:Image ;\n\
+                      pan:relatedToId <{set_iri}> .\n\
+               }}\n\
+             }} LIMIT {lim}"
+        );
+        let url = format!("{}/pan/{org}/{store}/sparql", self.pan_url);
+        let resp = self.send_with_service_token(|c| {
+            c.post(&url)
+                .timeout(Duration::from_secs(30))
+                .header("Content-Type", "application/sparql-query")
+                .header("Accept", "application/sparql-results+json")
+                .body(query.clone())
+        })?;
+        if !resp.status().is_success() {
+            anyhow::bail!("pand sparql for ImageSet returned {}", resp.status());
+        }
+        let val: serde_json::Value = resp.json()?;
+        let mut out = Vec::new();
+        if let Some(bindings) = val
+            .get("results")
+            .and_then(|r| r.get("bindings"))
+            .and_then(|b| b.as_array())
+        {
+            for row in bindings {
+                if let Some(img) = row
+                    .get("img")
+                    .and_then(|v| v.get("value"))
+                    .and_then(|v| v.as_str())
+                {
+                    out.push(img.to_string());
+                }
+            }
+        }
+        Ok(out)
+    }
+
     /// Score all non-rejected images in one Pan store in-place via `POST /pan/{org}/{store}/score`.
     pub fn score_store(
         &self,
