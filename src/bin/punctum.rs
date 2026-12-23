@@ -118,6 +118,7 @@ struct JudgeOpts {
     set_id: Option<String>,
     owner: bool,
     out: Option<PathBuf>,
+    flag: Option<String>,
     json: bool,
 }
 
@@ -179,6 +180,15 @@ fn parse_judge_opts(args: &[String]) -> Result<(JudgeOpts, Vec<String>), String>
                 opts.out = Some(PathBuf::from(
                     args.get(i).ok_or("--out requires a file path")?,
                 ));
+            }
+            "--flag" => {
+                i += 1;
+                opts.flag = Some(
+                    args.get(i)
+                        .ok_or("--flag requires a short note")?
+                        .trim()
+                        .to_string(),
+                );
             }
             "--owner" => opts.owner = true,
             "--json" => opts.json = true,
@@ -851,6 +861,25 @@ fn cmd_pick(args: &[String]) -> Result<(), String> {
     let resp_val: Value = resp.json().map_err(|e| e.to_string())?;
     let _ = fs::remove_file(&active_path);
 
+    if let Some(ref reason) = opts.flag {
+        if !reason.is_empty() {
+            let _ = fs::create_dir_all(punctum::state_dir());
+            let flag_path = punctum::state_dir().join("review-flags.jsonl");
+            let entry = json!({
+                "timestamp": chrono::Utc::now().to_rfc3339(),
+                "judge": format!("{org}/{judge}"),
+                "axis": active.axis,
+                "outcome": outcome,
+                "reason": reason,
+                "candidates": active.candidates.iter().map(|c| &c.image_id).collect::<Vec<_>>(),
+            });
+            if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(&flag_path) {
+                use std::io::Write;
+                let _ = writeln!(f, "{}", entry);
+            }
+        }
+    }
+
     let mut recent = load_recent(&org, &judge);
     for c in &active.candidates {
         recent.push_back(c.media_id.clone());
@@ -883,7 +912,7 @@ fn print_usage() {
          punctum start | stop | status\n  \
          punctum axes (--substrate <model> | --judge <org/store>) [--owner] [--json]\n  \
          punctum next (--substrate <model> | --judge <org/store>) [--axis <slug>] [--pan-store <org/store>] [--set <id>] [--owner] [--out <file>] [--json]\n  \
-         punctum pick <A|B|none|skip> (--substrate <model> | --judge <org/store>) [--owner] [--json]"
+         punctum pick <A|B|none|skip> (--substrate <model> | --judge <org/store>) [--flag <note>] [--owner] [--json]"
     );
 }
 
