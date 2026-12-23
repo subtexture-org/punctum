@@ -2011,6 +2011,160 @@ impl PunctumStore {
         })
     }
 
+    /// Return unique non-AFK judged image IRIs for an axis (ordered deterministically),
+    /// useful for extracting external spoke embeddings on the exact anchor pool.
+    pub fn anchor_ids_for_axis(&self, axis: &str, limit: usize) -> Vec<String> {
+        let axis_slug = canonical_axis_slug(axis);
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut out: Vec<String> = Vec::new();
+        if let Ok(log) = self.trials_log.read() {
+            for t in log.iter().rev() {
+                if t.is_afk || canonical_axis_slug(&t.axis_id) != axis_slug {
+                    continue;
+                }
+                for c in &t.candidates {
+                    if seen.insert(c.image_id.clone()) {
+                        out.push(c.image_id.clone());
+                        if out.len() >= limit {
+                            return out;
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Extract the `512`-byte Core Intuition Capsule and rank-`r` `UNLOCK` Master Key
+    /// for an axis from its live fitted `M_core` consensus probe.
+    pub fn master_key_via_pan(
+        &self,
+        pan: &crate::vectors::PanClient,
+        axis: &str,
+        rank: usize,
+    ) -> anyhow::Result<crate::consensus::MasterKeyCapsule> {
+        let axis_slug = canonical_axis_slug(axis);
+        let probes = self.ensure_probes_for_axis(pan, &axis_slug)?;
+        let best_probe = probes
+            .values()
+            .filter(|p| p.consensus_workspace().is_some())
+            .max_by_key(|p| {
+                p.consensus_diagnostics()
+                    .map(|d| d.anchors_used)
+                    .unwrap_or(0)
+            })
+            .ok_or_else(|| anyhow::anyhow!("no active consensus probe fitted for axis '{axis_slug}'"))?;
+        let ws = best_probe
+            .consensus_workspace()
+            .ok_or_else(|| anyhow::anyhow!("consensus workspace unavailable"))?;
+        let u_core = best_probe
+            .mean_core_direction()
+            .ok_or_else(|| anyhow::anyhow!("mean core direction unavailable"))?;
+
+        let trials: Vec<TrialRecord> = self
+            .trials_log
+            .read()
+            .map(|l| {
+                l.iter()
+                    .filter(|t| canonical_axis_slug(&t.axis_id) == axis_slug)
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        let spoke_names: Vec<String> = ws.spokes.iter().map(|s| s.index.clone()).collect();
+        let mut trial_iris: Vec<String> = Vec::new();
+        for t in &trials {
+            for c in &t.candidates {
+                trial_iris.push(c.image_id.clone());
+            }
+        }
+        let vectors_by_index = pan.fetch_multi_index_vectors(&spoke_names, &trial_iris);
+
+        ws.extract_master_key(&axis_slug, &u_core, &vectors_by_index, &trials, rank)
+            .ok_or_else(|| anyhow::anyhow!("failed to extract master key for axis '{axis_slug}'"))
+    }
+
+    /// Calibrate an external conditioning spoke (such as Krea2 `Qwen3-VL-4B`) onto this
+    /// axis's fitted `M_core`, run 5-fold holdout + 1,000-draw permutation null + zero-render
+    /// prompt duel transfer check, and return the pulled-back `UNLOCK` steering vector.
+    pub fn calibrate_external_spoke_via_pan(
+        &self,
+        pan: &crate::vectors::PanClient,
+        axis: &str,
+        spoke_name: &str,
+        rank: usize,
+        ext_anchors: &[(String, Vec<f32>)],
+    ) -> anyhow::Result<crate::consensus::ExternalSpokeCalibrationReport> {
+        let axis_slug = canonical_axis_slug(axis);
+        let probes = self.ensure_probes_for_axis(pan, &axis_slug)?;
+        let best_probe = probes
+            .values()
+            .filter(|p| p.consensus_workspace().is_some())
+            .max_by_key(|p| {
+                p.consensus_diagnostics()
+                    .map(|d| d.anchors_used)
+                    .unwrap_or(0)
+            })
+            .ok_or_else(|| anyhow::anyhow!("no active consensus probe fitted for axis '{axis_slug}'"))?;
+        let ws = best_probe
+            .consensus_workspace()
+            .ok_or_else(|| anyhow::anyhow!("consensus workspace unavailable"))?;
+        let u_core = best_probe
+            .mean_core_direction()
+            .ok_or_else(|| anyhow::anyhow!("mean core direction unavailable"))?;
+
+        let trials: Vec<TrialRecord> = self
+            .trials_log
+            .read()
+            .map(|l| {
+                l.iter()
+                    .filter(|t| canonical_axis_slug(&t.axis_id) == axis_slug)
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let spoke_names: Vec<String> = ws.spokes.iter().map(|s| s.index.clone()).collect();
+        let mut needed_iris: HashSet<String> = HashSet::new();
+        for (iri, _) in ext_anchors {
+            needed_iris.insert(iri.clone());
+        }
+        for t in &trials {
+            for c in &t.candidates {
+                needed_iris.insert(c.image_id.clone());
+            }
+        }
+        let iris_vec: Vec<String> = needed_iris.into_iter().collect();
+        let vectors_by_index = pan.fetch_multi_index_vectors(&spoke_names, &iris_vec);
+
+        let master = ws
+            .extract_master_key(&axis_slug, &u_core, &vectors_by_index, &trials, rank)
+            .ok_or_else(|| anyhow::anyhow!("failed to extract master key for axis '{axis_slug}'"))?;
+
+        // Decode composite direction from the extracted master key.
+        let comp_bytes = base64::Engine::decode(
+            &base64::engine::general_purpose::STANDARD,
+            &master.composite_core_direction_f32_base64,
+        )
+        .map_err(|e| anyhow::anyhow!("master key decode error: {e}"))?;
+        let comp_dir: Vec<f32> = comp_bytes
+            .chunks_exact(4)
+            .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+            .collect();
+
+        ws.calibrate_external_spoke(
+            &axis_slug,
+            spoke_name,
+            &u_core,
+            &comp_dir,
+            &vectors_by_index,
+            &trials,
+            ext_anchors,
+            pan.consensus().rotation_null_draws.max(1000),
+        )
+        .map_err(|e| anyhow::anyhow!("{e}"))
+    }
+
     /// Resolve a full Pan IRI, `{org}/{store}/{id}` shorthand, or bare `<id>` into
     /// a canonical `https://subtexture.org/{org}/{store}/pan/Image/{id}` IRI.
     pub fn resolve_image_iri(&self, raw: &str, pan_store_hint: Option<&str>) -> Option<String> {

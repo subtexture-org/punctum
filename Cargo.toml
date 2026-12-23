@@ -38,6 +38,7 @@ chrono = { version = "0.4", features = ["serde"] }
 rand = "0.8"
 sha2 = "0.10"
 half = "2"
+base64 = "0.22"
 nalgebra = { version = "0.33", default-features = false, features = ["std"] }
 
 axum = "0.8"
@@ -49,4 +50,3 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "mul
 [dev-dependencies]
 tempfile = "3"
 ed25519-dalek = "2"
-base64 = "0.22"

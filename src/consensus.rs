@@ -8,6 +8,8 @@
 //! weights analytically back into native Pan index coordinates with zero extra
 //! scoring latency.
 
+use base64::Engine as _;
+use half::f16;
 use nalgebra::DMatrix;
 use rand::rngs::StdRng;
 use rand::seq::SliceRandom;
@@ -140,6 +142,89 @@ pub struct ConsensusDiagnostics {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub latency_horizon_spearman: Option<f64>,
     pub latency_horizon_trials: usize,
+}
+
+/// Portable `512`-byte Core Intuition Capsule + rank-`r` `UNLOCK` Master Key in `M_core`.
+#[derive(Clone, Debug, Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct MasterKeyCapsule {
+    pub axis: String,
+    pub core_dim: usize,
+    pub rank: usize,
+    pub duel_pairs_used: usize,
+    /// `core_dim * 4` bytes (`f32le` base64): L2-normalized mean probe direction in `M_core`.
+    pub core_capsule_f32_base64: String,
+    /// `core_dim * 4` bytes (`f32le` base64): L2-normalized contrast-filtered direction `norm(U * alpha)`.
+    pub composite_core_direction_f32_base64: String,
+    /// `rank * core_dim * 4` bytes (`f32le` base64, row-major): top-`r` winner-minus-loser basis `U^T`.
+    pub master_key_basis_f32_base64: String,
+    pub singular_values: Vec<f64>,
+    pub positive_lift_weights: Vec<f64>,
+    pub core_contrast_alignment: f64,
+}
+
+/// Calibrated external conditioning spoke (e.g. Krea2 `Qwen3-VL-4B` tap layer)
+/// mapped into `M_core` with out-of-sample holdout, permutation null gate,
+/// zero-render prompt duel transfer check, and pulled-back `UNLOCK` steering vector.
+#[derive(Clone, Debug, Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ExternalSpokeCalibrationReport {
+    pub axis: String,
+    pub spoke_name: String,
+    pub native_dim: usize,
+    pub core_dim: usize,
+    pub effective_rank: usize,
+    pub anchors_requested: usize,
+    pub anchors_matched: usize,
+    pub mean_anchor_cosine: f64,
+    pub holdout_cosine: f64,
+    pub rotation_null_p: f64,
+    pub rotation_null_draws: usize,
+    pub passed_gate: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prompt_duel_accuracy: Option<f64>,
+    pub prompt_duel_pairs: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prompt_duel_rotation_null_p: Option<f64>,
+    /// `native_dim * 2` bytes (`f16le` base64): unit-norm steering vector pulled back from `u_core`.
+    pub steer_vector_f16_base64: String,
+    /// `native_dim * 2` bytes (`f16le` base64): unit-norm steering vector pulled back from `U * alpha`.
+    pub contrast_steer_vector_f16_base64: String,
+    pub core_capsule_f32_base64: String,
+}
+
+pub fn encode_f32le_b64(vals: &[f32]) -> String {
+    let mut bytes = Vec::with_capacity(vals.len() * 4);
+    for &v in vals {
+        bytes.extend_from_slice(&v.to_le_bytes());
+    }
+    base64::engine::general_purpose::STANDARD.encode(bytes)
+}
+
+pub fn encode_f16le_b64(vals: &[f32]) -> String {
+    let mut bytes = Vec::with_capacity(vals.len() * 2);
+    for &v in vals {
+        bytes.extend_from_slice(&f16::from_f32(v).to_le_bytes());
+    }
+    base64::engine::general_purpose::STANDARD.encode(bytes)
+}
+
+pub fn decode_f16le_b64(b64: &str) -> Result<Vec<f32>, String> {
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(b64.trim())
+        .map_err(|e| format!("invalid base64: {e}"))?;
+    if !bytes.len().is_multiple_of(2) || bytes.is_empty() {
+        return Err(format!("invalid f16le byte length: {}", bytes.len()));
+    }
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for chunk in bytes.chunks_exact(2) {
+        let v = f16::from_le_bytes([chunk[0], chunk[1]]).to_f32();
+        if !v.is_finite() {
+            return Err("non-finite f16 value in vector".into());
+        }
+        out.push(v);
+    }
+    Ok(out)
 }
 
 /// Fitted holographic consensus workspace `M = M_core ⊕ S_vis`.
@@ -779,6 +864,487 @@ impl ConsensusWorkspace {
     pub fn spoke_index_set(&self) -> Vec<&str> {
         self.spokes.iter().map(|s| s.index.as_str()).collect()
     }
+
+    /// Extract the `512`-byte Core Intuition Capsule (`u_core`) and rank-`r` `UNLOCK`
+    /// Master Key (`U_core`, `alpha`) from weighted winner-minus-loser core differences.
+    pub fn extract_master_key(
+        &self,
+        axis: &str,
+        u_core_mean: &[f32],
+        vectors_by_index: &HashMap<String, HashMap<String, Vec<f32>>>,
+        trials: &[crate::model::TrialRecord],
+        rank: usize,
+    ) -> Option<MasterKeyCapsule> {
+        let k = self.core_dim;
+        if u_core_mean.len() != k || k == 0 {
+            return None;
+        }
+        let u_norm = u_core_mean
+            .iter()
+            .map(|&v| (v as f64) * (v as f64))
+            .sum::<f64>()
+            .sqrt();
+        if u_norm <= 1e-12 {
+            return None;
+        }
+        let u_hat: Vec<f32> = u_core_mean
+            .iter()
+            .map(|&v| ((v as f64) / u_norm) as f32)
+            .collect();
+
+        // Collect winner-minus-loser difference vectors in spectral M_core coordinates.
+        let mut diffs: Vec<Vec<f64>> = Vec::new();
+        for t in trials {
+            if t.is_afk {
+                continue;
+            }
+            if t.trial_outcome != crate::model::TrialOutcome::Selected {
+                continue;
+            }
+            let Some(win_iri) = &t.winner_id else {
+                continue;
+            };
+            let proj_iri = |iri: &str| -> Option<Vec<f32>> {
+                let mut sp_map = HashMap::with_capacity(self.spokes.len());
+                for sp in &self.spokes {
+                    let v = vectors_by_index
+                        .get(&sp.index)
+                        .and_then(|m| m.get(iri))
+                        .filter(|v| v.len() == sp.native_dim)?;
+                    sp_map.insert(sp.index.as_str(), v.as_slice());
+                }
+                self.project_spectral_image(&sp_map).map(|(uc, _, _)| uc)
+            };
+            let Some(z_win) = proj_iri(win_iri) else {
+                continue;
+            };
+            for c in &t.candidates {
+                if &c.image_id == win_iri {
+                    continue;
+                }
+                if let Some(z_lose) = proj_iri(&c.image_id) {
+                    let mut d = Vec::with_capacity(k);
+                    for j in 0..k {
+                        d.push((z_win[j] - z_lose[j]) as f64);
+                    }
+                    diffs.push(d);
+                }
+            }
+        }
+
+        let duel_pairs_used = diffs.len();
+        let target_r = rank.clamp(1, 12).min(k);
+
+        let (basis_flat, sing_vals, lift_weights, composite_dir) = if duel_pairs_used >= 4 {
+            let n = duel_pairs_used;
+            let mut mat = DMatrix::<f64>::zeros(n, k);
+            for (i, row) in diffs.iter().enumerate() {
+                for j in 0..k {
+                    mat[(i, j)] = row[j];
+                }
+            }
+            let r_req = target_r.min(n);
+            let (s_vals, v_r) = top_k_right_singular(&mat, r_req, 0x4D4B_4559_0001 ^ (n as u64));
+            let r_eff = s_vals.len();
+            let mut basis = Vec::with_capacity(r_eff * k);
+            let mut alphas = Vec::with_capacity(r_eff);
+            let mut comp = vec![0.0_f64; k];
+            for col in 0..r_eff {
+                // Orient each singular vector so u_hat dot v_col >= 0.
+                let mut proj = 0.0_f64;
+                for j in 0..k {
+                    proj += (u_hat[j] as f64) * v_r[(j, col)];
+                }
+                let sign = if proj < 0.0 { -1.0 } else { 1.0 };
+                let lift = proj.abs() * s_vals[col];
+                alphas.push(lift);
+                for j in 0..k {
+                    let entry = sign * v_r[(j, col)];
+                    basis.push(entry as f32);
+                    comp[j] += lift * entry;
+                }
+            }
+            let comp_norm = comp.iter().map(|x| x * x).sum::<f64>().sqrt();
+            let comp_unit: Vec<f32> = if comp_norm > 1e-12 {
+                comp.iter().map(|&x| (x / comp_norm) as f32).collect()
+            } else {
+                u_hat.clone()
+            };
+            (basis, s_vals, alphas, comp_unit)
+        } else {
+            (u_hat.clone(), vec![1.0], vec![1.0], u_hat.clone())
+        };
+
+        let alignment: f64 = u_hat
+            .iter()
+            .zip(&composite_dir)
+            .map(|(&a, &b)| (a as f64) * (b as f64))
+            .sum();
+
+        Some(MasterKeyCapsule {
+            axis: axis.to_string(),
+            core_dim: k,
+            rank: sing_vals.len(),
+            duel_pairs_used,
+            core_capsule_f32_base64: encode_f32le_b64(&u_hat),
+            composite_core_direction_f32_base64: encode_f32le_b64(&composite_dir),
+            master_key_basis_f32_base64: encode_f32le_b64(&basis_flat),
+            singular_values: sing_vals,
+            positive_lift_weights: lift_weights,
+            core_contrast_alignment: alignment,
+        })
+    }
+
+    /// Calibrate an external conditioning spoke (e.g., Krea2 `Qwen3-VL-4B` hidden layer)
+    /// into this fitted `M_core`, run 5-fold cross-validated alignment + 1,000-draw
+    /// permutation null gate + zero-render out-of-fold prompt duel transfer test, and
+    /// pull the Master Key back into native external conditioning coordinates.
+    #[allow(clippy::too_many_arguments)]
+    pub fn calibrate_external_spoke(
+        &self,
+        axis: &str,
+        spoke_name: &str,
+        u_core_mean: &[f32],
+        composite_core_dir: &[f32],
+        vectors_by_index: &HashMap<String, HashMap<String, Vec<f32>>>,
+        trials: &[crate::model::TrialRecord],
+        ext_anchors: &[(String, Vec<f32>)],
+        null_draws: usize,
+    ) -> Result<ExternalSpokeCalibrationReport, String> {
+        let k = self.core_dim;
+        if ext_anchors.is_empty() {
+            return Err("no external anchor vectors supplied".into());
+        }
+        let d_ext = ext_anchors[0].1.len();
+        if d_ext < 4 || ext_anchors.iter().any(|(_, v)| v.len() != d_ext) {
+            return Err("inconsistent or too-small external vector dimensions".into());
+        }
+
+        // Match external anchors against live spectral M_core coordinates.
+        let mut matched_ids: Vec<String> = Vec::new();
+        let mut matched_ext: Vec<&[f32]> = Vec::new();
+        let mut matched_core: Vec<Vec<f64>> = Vec::new();
+        let mut id_to_row: HashMap<String, usize> = HashMap::new();
+
+        for (iri, v_ext) in ext_anchors {
+            if id_to_row.contains_key(iri) {
+                continue;
+            }
+            let mut sp_map = HashMap::with_capacity(self.spokes.len());
+            let mut ok = true;
+            for sp in &self.spokes {
+                if let Some(v) = vectors_by_index
+                    .get(&sp.index)
+                    .and_then(|m| m.get(iri))
+                    .filter(|v| v.len() == sp.native_dim)
+                {
+                    sp_map.insert(sp.index.as_str(), v.as_slice());
+                } else {
+                    ok = false;
+                    break;
+                }
+            }
+            if !ok {
+                continue;
+            }
+            if let Some((uc, _, _)) = self.project_spectral_image(&sp_map) {
+                let norm = uc.iter().map(|&x| (x as f64) * (x as f64)).sum::<f64>().sqrt();
+                if norm > 1e-9 {
+                    let row_idx = matched_ids.len();
+                    id_to_row.insert(iri.clone(), row_idx);
+                    matched_ids.push(iri.clone());
+                    matched_ext.push(v_ext.as_slice());
+                    matched_core.push(uc.iter().map(|&x| (x as f64) / norm).collect());
+                }
+            }
+        }
+
+        let n = matched_ids.len();
+        if n < 32 {
+            return Err(format!(
+                "only {n} external anchors matched live Pan vectors (need at least 32)"
+            ));
+        }
+
+        // Guardrail #1: sample-to-width ratio k_eff <= max(8, floor(N / 10)), capped at core_dim & d_ext.
+        let k_eff = k.min(d_ext).min((n / 10).max(8)).min(n.saturating_sub(2));
+
+        // Helper: fit orthonormal spectral projector Q_ext = R_ext * V_ext^T (k x d_ext)
+        // on a subset of anchor row indices, returning (mean_ext, q_ext).
+        let fit_subset = |rows: &[usize]| -> Option<(Vec<f64>, DMatrix<f64>)> {
+            let m = rows.len();
+            if m <= k_eff + 1 {
+                return None;
+            }
+            let mut mu = vec![0.0_f64; d_ext];
+            for &r in rows {
+                for j in 0..d_ext {
+                    mu[j] += matched_ext[r][j] as f64;
+                }
+            }
+            for x in &mut mu {
+                *x /= m as f64;
+            }
+            let mut xc = DMatrix::<f64>::zeros(m, d_ext);
+            let mut y_mat = DMatrix::<f64>::zeros(m, k);
+            for (loc, &r) in rows.iter().enumerate() {
+                for j in 0..d_ext {
+                    xc[(loc, j)] = (matched_ext[r][j] as f64) - mu[j];
+                }
+                for c in 0..k {
+                    y_mat[(loc, c)] = matched_core[r][c];
+                }
+            }
+            let (_, v_k) = top_k_right_singular(&xc, k_eff, 0x4B52_4541_0001 ^ (m as u64));
+            if v_k.ncols() < k_eff {
+                return None;
+            }
+            // Row-normalize projected anchors for Procrustes rotation fitting.
+            let mut xp = &xc * &v_k; // m x k_eff
+            for i in 0..m {
+                let mut ns = 0.0_f64;
+                for c in 0..k_eff {
+                    ns += xp[(i, c)] * xp[(i, c)];
+                }
+                let nm = ns.sqrt();
+                if nm > 1e-9 {
+                    for c in 0..k_eff {
+                        xp[(i, c)] /= nm;
+                    }
+                }
+            }
+            // Thin SVD of Y^T * X_p (k x k_eff): R_ext = U * V^T (k x k_eff, orthonormal columns).
+            let cross = y_mat.transpose() * xp;
+            let svd = cross.svd(true, true);
+            let (u, v_t) = (svd.u?, svd.v_t?);
+            let r_ext = u * v_t; // k x k_eff
+            let q_ext = r_ext * v_k.transpose(); // k x d_ext
+            Some((mu, q_ext))
+        };
+
+        let all_rows: Vec<usize> = (0..n).collect();
+        let (full_mu, full_q) = fit_subset(&all_rows)
+            .ok_or_else(|| "failed to fit external spoke Procrustes map".to_string())?;
+
+        let project_row_linear_and_unit = |mu: &[f64], q: &DMatrix<f64>, r: usize| -> (Vec<f64>, Vec<f64>) {
+            let mut xc = DMatrix::<f64>::zeros(d_ext, 1);
+            for j in 0..d_ext {
+                xc[(j, 0)] = (matched_ext[r][j] as f64) - mu[j];
+            }
+            let z = q * xc; // k x 1
+            let mut lin = vec![0.0_f64; k];
+            let mut ns = 0.0_f64;
+            for c in 0..k {
+                lin[c] = z[(c, 0)];
+                ns += lin[c] * lin[c];
+            }
+            let nm = ns.sqrt();
+            let unit = if nm > 1e-9 {
+                lin.iter().map(|&v| v / nm).collect()
+            } else {
+                vec![0.0_f64; k]
+            };
+            (lin, unit)
+        };
+
+        // In-sample mean cosine + 1,000-draw paired permutation null on aligned rows.
+        let mut aligned_full: Vec<Vec<f64>> = Vec::with_capacity(n);
+        let mut sum_in = 0.0_f64;
+        for r in 0..n {
+            let (_, z) = project_row_linear_and_unit(&full_mu, &full_q, r);
+            let cos: f64 = z
+                .iter()
+                .zip(&matched_core[r])
+                .map(|(&a, &b)| a * b)
+                .sum();
+            sum_in += cos;
+            aligned_full.push(z);
+        }
+        let mean_anchor_cosine = sum_in / (n as f64);
+
+        // 5-fold strictly out-of-sample cross-validation (refits mean, V_k, and R_ext per fold).
+        let folds = 5_usize.min(n).max(2);
+        let mut oof_proj: Vec<Vec<f64>> = vec![vec![0.0_f64; k]; n];
+        let mut oof_lin: Vec<Vec<f64>> = vec![vec![0.0_f64; k]; n];
+        let mut holdout_sum = 0.0_f64;
+        let mut holdout_cnt = 0_usize;
+        for fold in 0..folds {
+            let train_rows: Vec<usize> = (0..n).filter(|i| i % folds != fold).collect();
+            let test_rows: Vec<usize> = (0..n).filter(|i| i % folds == fold).collect();
+            if let Some((mu_f, q_f)) = fit_subset(&train_rows) {
+                for &r in &test_rows {
+                    let (lin, z) = project_row_linear_and_unit(&mu_f, &q_f, r);
+                    let cos: f64 = z
+                        .iter()
+                        .zip(&matched_core[r])
+                        .map(|(&a, &b)| a * b)
+                        .sum();
+                    holdout_sum += cos;
+                    holdout_cnt += 1;
+                    oof_lin[r] = lin;
+                    oof_proj[r] = z;
+                }
+            }
+        }
+        let holdout_cosine = if holdout_cnt > 0 {
+            holdout_sum / (holdout_cnt as f64)
+        } else {
+            0.0
+        };
+
+        // Paired permutation null gate against out-of-fold alignment.
+        let draws = null_draws.max(100);
+        let mut rng = StdRng::seed_from_u64(0x4B52_4541_4E55_4C4C ^ (n as u64));
+        let mut perm: Vec<usize> = (0..n).collect();
+        let mut ge_cnt = 0_usize;
+        for _ in 0..draws {
+            perm.shuffle(&mut rng);
+            let mut s = 0.0_f64;
+            for r in 0..n {
+                let target = &matched_core[perm[r]];
+                for c in 0..k {
+                    s += oof_proj[r][c] * target[c];
+                }
+            }
+            if (s / (n as f64)) >= holdout_cosine {
+                ge_cnt += 1;
+            }
+        }
+        let rotation_null_p = ((ge_cnt + 1) as f64) / ((draws + 1) as f64);
+        let passed_gate = holdout_cosine > 0.05 && rotation_null_p < 0.005;
+
+        // Pull back both u_core_mean and composite_core_dir into native external coordinates:
+        // v_steer = norm2(Q_ext^T * d_core).
+        let pullback = |dir_core: &[f32]| -> Vec<f32> {
+            let mut d_vec = DMatrix::<f64>::zeros(k, 1);
+            for c in 0..k {
+                d_vec[(c, 0)] = dir_core[c] as f64;
+            }
+            let pulled = full_q.transpose() * d_vec; // d_ext x 1
+            let mut out = vec![0.0_f64; d_ext];
+            let mut ns = 0.0_f64;
+            for j in 0..d_ext {
+                out[j] = pulled[(j, 0)];
+                ns += out[j] * out[j];
+            }
+            let nm = ns.sqrt();
+            if nm > 1e-12 {
+                out.iter().map(|&v| (v / nm) as f32).collect()
+            } else {
+                vec![0.0_f32; d_ext]
+            }
+        };
+
+        let u_norm = u_core_mean
+            .iter()
+            .map(|&v| (v as f64) * (v as f64))
+            .sum::<f64>()
+            .sqrt()
+            .max(1e-12);
+        let u_hat: Vec<f32> = u_core_mean
+            .iter()
+            .map(|&v| ((v as f64) / u_norm) as f32)
+            .collect();
+
+        let steer_vec = pullback(&u_hat);
+        let contrast_steer_vec = pullback(composite_core_dir);
+
+        // Guardrail #4: Zero-render out-of-fold prompt-only duel transfer test against
+        // 1,000 random unit directions in M_core (spherical null matching Haar O(k)).
+        let mut duel_diffs: Vec<Vec<f64>> = Vec::new();
+        for t in trials {
+            if t.is_afk || t.trial_outcome != crate::model::TrialOutcome::Selected {
+                continue;
+            }
+            let Some(win_iri) = &t.winner_id else {
+                continue;
+            };
+            let Some(&rw) = id_to_row.get(win_iri) else {
+                continue;
+            };
+            for c in &t.candidates {
+                if &c.image_id == win_iri {
+                    continue;
+                }
+                if let Some(&rl) = id_to_row.get(&c.image_id) {
+                    let mut diff = Vec::with_capacity(k);
+                    for j in 0..k {
+                        diff.push(oof_lin[rw][j] - oof_lin[rl][j]);
+                    }
+                    duel_diffs.push(diff);
+                }
+            }
+        }
+
+        let prompt_duel_pairs = duel_diffs.len();
+        let (prompt_duel_accuracy, prompt_duel_rotation_null_p) = if prompt_duel_pairs >= 10 {
+            let mut wins = 0_usize;
+            for diff in &duel_diffs {
+                let score: f64 = diff
+                    .iter()
+                    .zip(&u_hat)
+                    .map(|(&d, &u)| d * (u as f64))
+                    .sum();
+                if score > 0.0 {
+                    wins += 1;
+                }
+            }
+            let obs_acc = (wins as f64) / (prompt_duel_pairs as f64);
+            let mut null_ge = 0_usize;
+            for _ in 0..draws {
+                // Sample a Haar-uniform unit vector on S^{k-1} (exact distribution of Q * u_hat
+                // for Q ~ Haar(O(k))).
+                let mut g = vec![0.0_f64; k];
+                let mut ns = 0.0_f64;
+                for val in &mut g {
+                    let u1: f64 = rng.gen_range(1e-12..1.0);
+                    let u2: f64 = rng.gen_range(0.0..std::f64::consts::TAU);
+                    let z = (-2.0 * u1.ln()).sqrt() * u2.cos();
+                    *val = z;
+                    ns += z * z;
+                }
+                let inv = 1.0 / ns.sqrt().max(1e-12);
+                for val in &mut g {
+                    *val *= inv;
+                }
+                let mut nw = 0_usize;
+                for diff in &duel_diffs {
+                    let s: f64 = diff.iter().zip(&g).map(|(&d, &r)| d * r).sum();
+                    if s > 0.0 {
+                        nw += 1;
+                    }
+                }
+                if (nw as f64) / (prompt_duel_pairs as f64) >= obs_acc {
+                    null_ge += 1;
+                }
+            }
+            let p_val = ((null_ge + 1) as f64) / ((draws + 1) as f64);
+            (Some(obs_acc), Some(p_val))
+        } else {
+            (None, None)
+        };
+
+        Ok(ExternalSpokeCalibrationReport {
+            axis: axis.to_string(),
+            spoke_name: spoke_name.to_string(),
+            native_dim: d_ext,
+            core_dim: k,
+            effective_rank: k_eff,
+            anchors_requested: ext_anchors.len(),
+            anchors_matched: n,
+            mean_anchor_cosine,
+            holdout_cosine,
+            rotation_null_p,
+            rotation_null_draws: draws,
+            passed_gate,
+            prompt_duel_accuracy,
+            prompt_duel_pairs,
+            prompt_duel_rotation_null_p,
+            steer_vector_f16_base64: encode_f16le_b64(&steer_vec),
+            contrast_steer_vector_f16_base64: encode_f16le_b64(&contrast_steer_vec),
+            core_capsule_f32_base64: encode_f32le_b64(&u_hat),
+        })
+    }
 }
 
 /// Smooth deliberation-latency weight for non-AFK trials.
@@ -1401,5 +1967,177 @@ mod tests {
                 "folding mismatch: virtual={virtual_logit} folded={folded_logit}"
             );
         }
+    }
+
+    #[test]
+    fn master_key_and_external_spoke_calibration_pass_gates_and_transfer_duels() {
+        let mut rng = StdRng::seed_from_u64(0x4B52_4541_5445_5354);
+        let (da, db, dext, k) = (24, 18, 28, 6);
+        let n_items = 96;
+
+        // Orthonormal embeddings of shared latent z into 3 distinct spaces: spoke a, spoke b, external Krea2 TE.
+        let mut vecs_a = HashMap::new();
+        let mut vecs_b = HashMap::new();
+        let mut ext_anchors = Vec::with_capacity(n_items);
+        let mut z_true: Vec<Vec<f32>> = Vec::with_capacity(n_items);
+
+        let rand_proj = |rng: &mut StdRng, d_out: usize, d_in: usize| -> DMatrix<f64> {
+            let mut m = DMatrix::<f64>::zeros(d_out, d_in);
+            for r in 0..d_out {
+                for c in 0..d_in {
+                    m[(r, c)] = rng.gen_range(-1.0..1.0);
+                }
+            }
+            m.qr().q()
+        };
+        let qa = rand_proj(&mut rng, da, k);
+        let qb = rand_proj(&mut rng, db, k);
+        let qext = rand_proj(&mut rng, dext, k);
+
+        for i in 0..n_items {
+            let iri = format!("https://subtexture.org/acme/studio/pan/Image/mk_{i:04}");
+            let z: Vec<f32> = (0..k).map(|_| rng.gen_range(-1.0..1.0)).collect();
+            let zv = DMatrix::from_fn(k, 1, |r, _| z[r] as f64);
+            let make_v = |q: &DMatrix<f64>, d: usize, rng: &mut StdRng| -> Vec<f32> {
+                let p = q * &zv;
+                let mut v: Vec<f32> = (0..d)
+                    .map(|j| (p[(j, 0)] as f32) + rng.gen_range(-0.08..0.08))
+                    .collect();
+                let nm = v.iter().map(|x| x * x).sum::<f32>().sqrt().max(1e-6);
+                for x in &mut v {
+                    *x /= nm;
+                }
+                v
+            };
+            vecs_a.insert(iri.clone(), make_v(&qa, da, &mut rng));
+            vecs_b.insert(iri.clone(), make_v(&qb, db, &mut rng));
+            ext_anchors.push((iri, make_v(&qext, dext, &mut rng)));
+            z_true.push(z);
+        }
+
+        let mut by_idx = HashMap::new();
+        by_idx.insert("a".to_string(), vecs_a.clone());
+        by_idx.insert("b".to_string(), vecs_b.clone());
+
+        let cfg = ConsensusConfig {
+            enabled: true,
+            spectral_lossless: true,
+            core_dim: k,
+            shell_dino_residual_dim: 4,
+            min_anchors: 16,
+            target_anchors: n_items,
+            rotation_null_draws: 100,
+            spokes: vec![
+                ConsensusSpokeSpec {
+                    name: "a".into(),
+                    index: "a".into(),
+                    family: "fa".into(),
+                    role: SpokeRole::Core,
+                    optional: false,
+                },
+                ConsensusSpokeSpec {
+                    name: "b".into(),
+                    index: "b".into(),
+                    family: "fb".into(),
+                    role: SpokeRole::CoreAndShell,
+                    optional: false,
+                },
+            ],
+            ..ConsensusConfig::default()
+        };
+        let ws = ConsensusWorkspace::fit(&by_idx, &cfg).expect("ws");
+
+        // Define a ground-truth preference direction in M_core and generate 60 duels.
+        let pref_dir: Vec<f32> = (0..k).map(|j| if j == 0 { 0.8 } else if j == 1 { -0.6 } else { 0.0 }).collect();
+        let ts = chrono::DateTime::parse_from_rfc3339("2026-12-22T00:00:00-08:00").unwrap();
+        let mut trials = Vec::new();
+        for d in 0..60 {
+            let i0 = (d * 2) % n_items;
+            let i1 = (d * 2 + 1) % n_items;
+            let iri0 = format!("https://subtexture.org/acme/studio/pan/Image/mk_{i0:04}");
+            let iri1 = format!("https://subtexture.org/acme/studio/pan/Image/mk_{i1:04}");
+            let mut m0 = HashMap::new();
+            m0.insert("a", vecs_a[&iri0].as_slice());
+            m0.insert("b", vecs_b[&iri0].as_slice());
+            let mut m1 = HashMap::new();
+            m1.insert("a", vecs_a[&iri1].as_slice());
+            m1.insert("b", vecs_b[&iri1].as_slice());
+            let (u0, _, _) = ws.project_spectral_image(&m0).unwrap();
+            let (u1, _, _) = ws.project_spectral_image(&m1).unwrap();
+            let s0: f32 = u0.iter().zip(&pref_dir).map(|(x, w)| x * w).sum();
+            let s1: f32 = u1.iter().zip(&pref_dir).map(|(x, w)| x * w).sum();
+            let win = if s0 >= s1 { iri0.clone() } else { iri1.clone() };
+            trials.push(crate::model::TrialRecord {
+                id: format!("t_{d}"),
+                axis_id: "punctum".into(),
+                trial_format: crate::model::TrialFormat::Duel,
+                trial_outcome: crate::model::TrialOutcome::Selected,
+                winner_id: Some(win),
+                candidates: vec![
+                    crate::model::CandidateSlot {
+                        slot_index: 0,
+                        image_id: iri0,
+                        prior_score: None,
+                    },
+                    crate::model::CandidateSlot {
+                        slot_index: 1,
+                        image_id: iri1,
+                        prior_score: None,
+                    },
+                ],
+                sampling_strategy: Some(crate::model::SamplingStrategy::GrayZone),
+                created_date: ts,
+                decision_milliseconds: Some(1500),
+                is_afk: false,
+                run_id: None,
+                stimulus_id: None,
+                author: "tester".into(),
+            });
+        }
+
+        let mk = ws
+            .extract_master_key("punctum", &pref_dir, &by_idx, &trials, 4)
+            .expect("master key");
+        assert_eq!(mk.core_dim, k);
+        assert_eq!(mk.duel_pairs_used, 60);
+        assert!(mk.core_contrast_alignment > 0.7);
+
+        let comp_bytes = base64::engine::general_purpose::STANDARD
+            .decode(&mk.composite_core_direction_f32_base64)
+            .unwrap();
+        let comp_dir: Vec<f32> = comp_bytes
+            .chunks_exact(4)
+            .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+            .collect();
+
+        let cal = ws
+            .calibrate_external_spoke(
+                "punctum",
+                "krea2-qwen3vl-4b-l26",
+                &pref_dir,
+                &comp_dir,
+                &by_idx,
+                &trials,
+                &ext_anchors,
+                300,
+            )
+            .expect("calibrate external spoke");
+        assert!(cal.passed_gate, "expected gate pass: {cal:?}");
+        assert!(cal.holdout_cosine > 0.80, "holdout={}", cal.holdout_cosine);
+        assert!(cal.rotation_null_p < 0.005, "p_rot={}", cal.rotation_null_p);
+        assert!(
+            cal.prompt_duel_accuracy.unwrap_or(0.0) > 0.75,
+            "prompt duel transfer={:?}",
+            cal.prompt_duel_accuracy
+        );
+        assert!(
+            cal.prompt_duel_rotation_null_p.unwrap_or(1.0) < 0.01,
+            "prompt duel null p={:?}",
+            cal.prompt_duel_rotation_null_p
+        );
+        let v_steer = decode_f16le_b64(&cal.steer_vector_f16_base64).expect("decode f16");
+        assert_eq!(v_steer.len(), dext);
+        let vn = v_steer.iter().map(|x| x * x).sum::<f32>().sqrt();
+        assert!((vn - 1.0).abs() < 1e-2, "steer vector must be unit norm: {vn}");
     }
 }
