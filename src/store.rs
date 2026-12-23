@@ -1401,6 +1401,7 @@ impl PunctumStore {
     /// Build a live, fresh active-learning queue directly from `pand` `POST /score`
     /// + `POST /vectors` over only the ~256-item shortlist.
     /// Automatically uses every configured index that meets `min_coverage` on each store.
+    #[allow(clippy::too_many_arguments)]
     pub fn build_queue_via_pan(
         &self,
         pan: &crate::vectors::PanClient,
@@ -1410,6 +1411,7 @@ impl PunctumStore {
         pan_store_filter: Option<&str>,
         set_id: Option<&str>,
         extra_exclude_ids: &[String],
+        exclude_steered: bool,
     ) -> Vec<crate::probe::QueueSlate> {
         let axis_slug = canonical_axis_slug(axis);
         let all_stores = pan.refresh_stores(15);
@@ -1435,6 +1437,10 @@ impl PunctumStore {
         }
 
         let mut judged = self.judged_iris_for_axis(&axis_slug);
+        if exclude_steered {
+            let steered = pan.fetch_steered_iris(&target_stores, 30);
+            judged.extend(steered);
+        }
         let mut extra_bare_all_stores: Vec<String> = Vec::new();
         for raw in extra_exclude_ids {
             let trimmed = raw.trim().trim_start_matches('<').trim_end_matches('>');
