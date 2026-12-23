@@ -6,9 +6,9 @@
 use punctum::config::CliOverrides;
 use punctum::service_token::ServiceToken;
 use punctum::vectors::{discover_pan_stores_from_config, PanClient, PanStoreDir};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 fn parse_cli_args() -> anyhow::Result<CliOverrides> {
     let mut cli = CliOverrides::default();
@@ -122,15 +122,84 @@ async fn run() -> anyhow::Result<()> {
         }
     }
 
+    let judges_dir = punctum::state_dir().join("judges");
+    let mut store_roots: HashMap<(String, String), PathBuf> = HashMap::new();
     let mut stores = Vec::new();
     for dir in &all_dirs {
         match punctum::store::PunctumStore::open(&dir.org, &dir.store, &dir.root) {
-            Ok(s) => stores.push(Arc::new(s)),
+            Ok(s) => {
+                store_roots.insert((dir.org.clone(), dir.store.clone()), dir.root.clone());
+                stores.push(Arc::new(s));
+                // Discover existing `<squaddie>-on-<substrate>` judge profiles inside `.punctum/_ignore/substrates/`.
+                let sub_root = dir.root.join(".punctum/_ignore/substrates");
+                if let Ok(entries) = std::fs::read_dir(&sub_root) {
+                    for entry in entries.flatten() {
+                        if !entry.path().is_dir() {
+                            continue;
+                        }
+                        let Some(sub_name) = entry.file_name().to_str().map(String::from) else {
+                            continue;
+                        };
+                        let full_name = format!("{}-on-{sub_name}", dir.store);
+                        if punctum::store::parse_substrate_store_name(&full_name).is_none() {
+                            continue;
+                        }
+                        match punctum::store::PunctumStore::open_substrate(
+                            &dir.org,
+                            &full_name,
+                            &dir.store,
+                            &dir.root,
+                            entry.path(),
+                        ) {
+                            Ok(ss) => stores.push(Arc::new(ss)),
+                            Err(e) => eprintln!(
+                                "punctumd: {}/{full_name} not opened: {e:#}",
+                                dir.org
+                            ),
+                        }
+                    }
+                }
+            }
             Err(e) => eprintln!(
                 "punctumd: {} ({}) not opened: {e:#}",
                 dir.slug(),
                 dir.root.display()
             ),
+        }
+    }
+    // Discover existing standalone control judges (`base-on-<substrate>`) under `judges_dir/<org>/`.
+    if let Ok(orgs) = std::fs::read_dir(&judges_dir) {
+        for org_entry in orgs.flatten() {
+            if !org_entry.path().is_dir() {
+                continue;
+            }
+            let Some(org_name) = org_entry.file_name().to_str().map(String::from) else {
+                continue;
+            };
+            if let Ok(judges) = std::fs::read_dir(org_entry.path()) {
+                for j_entry in judges.flatten() {
+                    if !j_entry.path().is_dir() {
+                        continue;
+                    }
+                    let Some(j_name) = j_entry.file_name().to_str().map(String::from) else {
+                        continue;
+                    };
+                    if punctum::store::parse_substrate_store_name(&j_name).is_none() {
+                        continue;
+                    }
+                    let data_dir = j_entry.path();
+                    match punctum::store::PunctumStore::open_substrate(
+                        &org_name,
+                        &j_name,
+                        &j_name,
+                        &data_dir,
+                        data_dir.clone(),
+                    ) {
+                        Ok(js) => stores.push(Arc::new(js)),
+                        Err(e) => eprintln!("punctumd: {org_name}/{j_name} not opened: {e:#}"),
+                    }
+                }
+            }
         }
     }
     if stores.is_empty() {
@@ -202,7 +271,9 @@ async fn run() -> anyhow::Result<()> {
     );
 
     let app = Arc::new(punctum::http::App {
-        stores,
+        stores: RwLock::new(stores),
+        store_roots,
+        judges_dir,
         pan,
         index,
         keyring,

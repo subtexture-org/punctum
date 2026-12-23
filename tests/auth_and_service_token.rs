@@ -13,8 +13,9 @@ use punctum::service_token::ServiceToken;
 use punctum::store::{now, PunctumStore};
 use punctum::vectors::PanClient;
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 fn now_secs() -> u64 {
@@ -247,8 +248,15 @@ async fn permissive_vs_enforced_auth_gates_and_stores_redaction() {
     let keyring = tessera::Keyring::subtexture_at(paths.jwks_file());
     let auth_mode = AuthModeCache::for_paths_with_ttl(paths.clone(), Duration::from_millis(1));
 
+    let mut store_roots = HashMap::new();
+    store_roots.insert(("alpha".into(), "alice".into()), alice_dir.clone());
+    store_roots.insert(("alpha".into(), "bob".into()), bob_dir.clone());
+    let judges_dir = tmp.path().join("judges");
+
     let app = Arc::new(App {
-        stores: vec![Arc::clone(&alice_store), Arc::clone(&bob_store)],
+        stores: RwLock::new(vec![Arc::clone(&alice_store), Arc::clone(&bob_store)]),
+        store_roots,
+        judges_dir,
         pan,
         index: punctum::query_index().unwrap(),
         keyring,
@@ -686,6 +694,68 @@ async fn permissive_vs_enforced_auth_gates_and_stores_redaction() {
         .unwrap();
     assert!(stores_owner[0].get("folder").is_some());
     assert!(stores_owner[1].get("folder").is_some());
+
+    // 5. Substrate-qualified judge stores (`<squaddie>-on-<substrate>` and `base-on-<substrate>`):
+    // - Unauthorized squadmate (bob) is denied BEFORE any directory is created on disk.
+    assert_eq!(
+        http.post(format!("{base_url}/punctum/alpha/alice-on-model-a/trials"))
+            .bearer_auth(&bob_tok)
+            .json(&trial_body)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert!(
+        !alice_dir.join(".punctum/_ignore/substrates/model-a").exists(),
+        "denied request must not create substrate folder on disk"
+    );
+
+    // - Store owner (alice) auto-provisions `alpha/alice-on-model-a` and records trials cleanly.
+    assert_eq!(
+        http.get(format!("{base_url}/punctum/alpha/alice-on-model-a/axes"))
+            .bearer_auth(&alice_tok)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        http.post(format!("{base_url}/punctum/alpha/alice-on-model-a/trials"))
+            .bearer_auth(&alice_tok)
+            .json(&trial_body)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CREATED
+    );
+    assert!(alice_dir.join(".punctum/_ignore/substrates/model-a").is_dir());
+
+    // - Squadmate (bob) cannot write to `alpha/base-on-model-a`, while host owner can auto-provision it.
+    assert_eq!(
+        http.post(format!("{base_url}/punctum/alpha/base-on-model-a/trials"))
+            .bearer_auth(&bob_tok)
+            .json(&trial_body)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        http.post(format!("{base_url}/punctum/alpha/base-on-model-a/trials"))
+            .bearer_auth(&owner_tok)
+            .json(&trial_body)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CREATED
+    );
+    assert!(tmp.path().join("judges/alpha/base-on-model-a").is_dir());
 }
 
 #[derive(Clone)]

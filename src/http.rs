@@ -100,7 +100,11 @@ impl AuthModeCache {
 }
 
 pub struct App {
-    pub stores: Vec<Arc<PunctumStore>>,
+    pub stores: std::sync::RwLock<Vec<Arc<PunctumStore>>>,
+    /// Map of `(org, base_store)` -> repo root for auto-provisioning `<squaddie>-on-<substrate>` stores.
+    pub store_roots: HashMap<(String, String), std::path::PathBuf>,
+    /// Root folder for standalone control judges such as `base-on-<substrate>`.
+    pub judges_dir: std::path::PathBuf,
     pub pan: Arc<PanClient>,
     pub index: calamus::Index,
     pub keyring: tessera::Keyring,
@@ -118,6 +122,57 @@ impl App {
 
     pub fn machine_owner(&self) -> Option<tessera::Owner> {
         self.keyring.owner().ok().flatten()
+    }
+
+    pub fn stores_snapshot(&self) -> Vec<Arc<PunctumStore>> {
+        self.stores
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub fn get_mounted_store(&self, org: &str, name: &str) -> Option<Arc<PunctumStore>> {
+        self.stores
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .find(|s| s.org == org && s.name == name)
+            .cloned()
+    }
+
+    /// Look up an existing store, or lazily provision `<squaddie>-on-<substrate>`
+    /// (inside `<squaddie-root>/.punctum/_ignore/substrates/<substrate>/`) or
+    /// `base-on-<substrate>` (inside `<judges_dir>/<org>/base-on-<substrate>/`).
+    /// Must only be called AFTER `enforce_store_access` has authorized the caller.
+    pub fn find_or_open_store(
+        &self,
+        org: &str,
+        name: &str,
+    ) -> Result<Option<Arc<PunctumStore>>, String> {
+        if let Some(existing) = self.get_mounted_store(org, name) {
+            return Ok(Some(existing));
+        }
+        let Some((base_name, substrate)) = crate::store::parse_substrate_store_name(name) else {
+            return Ok(None);
+        };
+        let mut guard = self.stores.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = guard.iter().find(|s| s.org == org && s.name == name) {
+            return Ok(Some(Arc::clone(existing)));
+        }
+        let opened = if base_name == "base" {
+            let data_dir = self.judges_dir.join(org).join(name);
+            PunctumStore::open_substrate(org, name, name, &data_dir, data_dir.clone())
+                .map_err(|e| format!("failed to open base judge store {org}/{name}: {e:#}"))?
+        } else if let Some(root) = self.store_roots.get(&(org.to_string(), base_name.to_string())) {
+            let data_dir = root.join(".punctum/_ignore/substrates").join(substrate);
+            PunctumStore::open_substrate(org, name, base_name, root, data_dir)
+                .map_err(|e| format!("failed to open substrate store {org}/{name}: {e:#}"))?
+        } else {
+            return Ok(None);
+        };
+        let arc = Arc::new(opened);
+        guard.push(Arc::clone(&arc));
+        Ok(Some(arc))
     }
 }
 
@@ -258,21 +313,25 @@ fn denial_response(denial: tessera::Denial) -> Response {
 }
 
 fn find_store(app: &App, (org, name): &(String, String)) -> Result<Arc<PunctumStore>, Response> {
-    app.stores
-        .iter()
-        .find(|s| s.org == *org && s.name == *name)
-        .cloned()
-        .ok_or_else(|| {
+    match app.find_or_open_store(org, name) {
+        Ok(Some(ps)) => Ok(ps),
+        Ok(None) => {
             if app.current_auth_mode().is_enforced() {
-                error(StatusCode::NOT_FOUND, format!("no store {org}/{name}"))
+                Err(error(StatusCode::NOT_FOUND, format!("no store {org}/{name}")))
             } else {
-                let known: Vec<String> = app.stores.iter().map(|s| s.store_slug()).collect();
-                error(
+                let known: Vec<String> = app
+                    .stores_snapshot()
+                    .iter()
+                    .map(|s| s.store_slug())
+                    .collect();
+                Err(error(
                     StatusCode::NOT_FOUND,
                     format!("no store {org}/{name}; stores here: {}", known.join(", ")),
-                )
+                ))
             }
-        })
+        }
+        Err(msg) => Err(error(StatusCode::INTERNAL_SERVER_ERROR, msg)),
+    }
 }
 
 fn validate_axis(ps: &PunctumStore, raw: Option<&str>) -> Result<String, Response> {
@@ -442,7 +501,16 @@ async fn enforce_store_access(
     let owner = app.machine_owner();
     let caller = req.extensions().get::<Seen>().and_then(|s| s.0.as_ref());
 
-    if let Some(ps) = app.stores.iter().find(|s| s.org == org && s.name == store) {
+    let mounted = app.get_mounted_store(&org, &store);
+    let parent_for_substrate = if mounted.is_none() {
+        crate::store::parse_substrate_store_name(&store)
+            .filter(|(base, _)| *base != "base")
+            .and_then(|(base, _)| app.get_mounted_store(&org, base))
+    } else {
+        None
+    };
+
+    if let Some(ps) = mounted.or(parent_for_substrate) {
         let all_graphs = ps.graphs();
         let trials_only: Vec<tessera::GraphDescriptor> = all_graphs
             .iter()
@@ -558,7 +626,7 @@ async fn whoami(State(app): State<Shared>, axum::Extension(seen): axum::Extensio
 #[utoipa::path(get, path = "/punctum/health", tag = "meta", responses((status = 200)))]
 async fn health(State(app): State<Shared>) -> Response {
     let stores: Vec<_> = app
-        .stores
+        .stores_snapshot()
         .iter()
         .map(|s| {
             let scored = s.scores.read().map(|m| m.len()).unwrap_or(0);
@@ -862,7 +930,7 @@ async fn list_stores(
     let mode = app.current_auth_mode();
     let owner = app.machine_owner();
     let out: Vec<_> = app
-        .stores
+        .stores_snapshot()
         .iter()
         .map(|s| {
             let graphs = s.graphs();
