@@ -201,6 +201,24 @@ pub fn encode_f32le_b64(vals: &[f32]) -> String {
     base64::engine::general_purpose::STANDARD.encode(bytes)
 }
 
+pub fn decode_f32le_b64(b64: &str) -> Result<Vec<f32>, String> {
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(b64.trim())
+        .map_err(|e| format!("invalid base64: {e}"))?;
+    if !bytes.len().is_multiple_of(4) || bytes.is_empty() {
+        return Err(format!("invalid f32le byte length: {}", bytes.len()));
+    }
+    let mut out = Vec::with_capacity(bytes.len() / 4);
+    for chunk in bytes.chunks_exact(4) {
+        let v = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        if !v.is_finite() {
+            return Err("non-finite f32 value in vector".into());
+        }
+        out.push(v);
+    }
+    Ok(out)
+}
+
 pub fn encode_f16le_b64(vals: &[f32]) -> String {
     let mut bytes = Vec::with_capacity(vals.len() * 2);
     for &v in vals {
@@ -1529,7 +1547,7 @@ fn subset_rows(mat: &DMatrix<f64>, rows: &[usize]) -> DMatrix<f64> {
 /// Compute top-`k` singular values and right singular vectors `V_k (D x k)` of `X (N x D)`.
 /// Uses exact SVD for small matrices and Halko-Martinsson-Tropp randomized SVD (with
 /// 2 power iterations) when `min(N, D) > 256` for `< 80 ms` performance on 2500 x 2560 matrices.
-fn top_k_right_singular(x: &DMatrix<f64>, k: usize, seed: u64) -> (Vec<f64>, DMatrix<f64>) {
+pub(crate) fn top_k_right_singular(x: &DMatrix<f64>, k: usize, seed: u64) -> (Vec<f64>, DMatrix<f64>) {
     let (n, d) = (x.nrows(), x.ncols());
     let k_eff = k.min(n).min(d);
     if k_eff == 0 {

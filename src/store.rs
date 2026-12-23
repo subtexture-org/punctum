@@ -2410,6 +2410,224 @@ impl PunctumStore {
         })
     }
 
+    /// Fit the universal `M_core <-> Krea2` compass bridge using this store's
+    /// consensus workspace and anchor pool, returning the persisted-ready bridge.
+    #[allow(clippy::too_many_arguments)]
+    pub fn calibrate_krea2_bridge_via_pan(
+        &self,
+        pan: &crate::vectors::PanClient,
+        axis: &str,
+        encode_url: &str,
+        caller_authorization: Option<&str>,
+        taps: &[usize],
+        pool: &str,
+        text_source: &str,
+        max_anchors: usize,
+        batch_size: usize,
+    ) -> anyhow::Result<crate::compass::Krea2CompassBridge> {
+        let axis_slug = canonical_axis_slug(axis);
+        let probes = self.ensure_probes_for_axis(pan, &axis_slug)?;
+        let best_probe = probes
+            .values()
+            .filter(|p| p.consensus_workspace().is_some())
+            .max_by_key(|p| {
+                p.consensus_diagnostics()
+                    .map(|d| d.anchors_used)
+                    .unwrap_or(0)
+            })
+            .ok_or_else(|| anyhow::anyhow!("no active consensus probe fitted for axis '{axis_slug}'"))?;
+        let ws = best_probe
+            .consensus_workspace()
+            .ok_or_else(|| anyhow::anyhow!("consensus workspace unavailable"))?;
+
+        let candidate_iris = self.anchor_ids_for_axis(&axis_slug, max_anchors);
+        if candidate_iris.len() < 32 {
+            anyhow::bail!(
+                "only {} judged anchors on axis '{axis_slug}' (need at least 32)",
+                candidate_iris.len()
+            );
+        }
+        let texts_map = pan.fetch_image_texts(&candidate_iris, text_source);
+        let pairs: Vec<(String, String)> = candidate_iris
+            .iter()
+            .filter_map(|iri| texts_map.get(iri).map(|txt| (iri.clone(), txt.clone())))
+            .collect();
+        if pairs.len() < 32 {
+            anyhow::bail!(
+                "only {} anchors had text for source '{text_source}' (need at least 32)",
+                pairs.len()
+            );
+        }
+
+        let client = reqwest::blocking::Client::builder()
+            .timeout(std::time::Duration::from_secs(180))
+            .build()?;
+
+        let eff_batch = batch_size.clamp(1, 64);
+        let mut by_tap: HashMap<usize, Vec<(String, Vec<f32>)>> = HashMap::new();
+        let mut tap_layers: HashMap<usize, usize> = HashMap::new();
+
+        for (batch_idx, chunk) in pairs.chunks(eff_batch).enumerate() {
+            let prompts: Vec<&str> = chunk.iter().map(|(_, p)| p.as_str()).collect();
+            let body = serde_json::json!({
+                "prompts": prompts,
+                "taps": taps,
+                "pool": pool,
+            });
+            let mut req = client.post(encode_url).json(&body);
+            if let Some(auth) = caller_authorization {
+                req = req.header("Authorization", auth);
+            }
+            let resp = req
+                .send()
+                .map_err(|e| anyhow::anyhow!("encode request failed at batch {batch_idx}: {e}"))?;
+            if !resp.status().is_success() {
+                let status = resp.status();
+                let txt = resp.text().unwrap_or_default();
+                anyhow::bail!("encode endpoint returned {status}: {txt}");
+            }
+            let payload: serde_json::Value = resp.json()?;
+            if let Some(tl) = payload.get("tapLayers").and_then(|v| v.as_object()) {
+                for (k, v) in tl {
+                    if let (Ok(ti), Some(li)) = (k.parse::<usize>(), v.as_u64()) {
+                        tap_layers.insert(ti, li as usize);
+                    }
+                }
+            }
+            let Some(vbt) = payload.get("vectorsByTap").and_then(|v| v.as_object()) else {
+                anyhow::bail!("encode response missing vectorsByTap");
+            };
+            for &ti in taps {
+                let key = ti.to_string();
+                let Some(arr) = vbt.get(&key).and_then(|v| v.as_array()) else {
+                    anyhow::bail!("encode response missing tap {ti}");
+                };
+                if arr.len() != chunk.len() {
+                    anyhow::bail!(
+                        "encode tap {ti} returned {} vectors for {} prompts",
+                        arr.len(),
+                        chunk.len()
+                    );
+                }
+                let entry = by_tap.entry(ti).or_default();
+                for ((iri, _), b64_val) in chunk.iter().zip(arr.iter()) {
+                    let b64 = b64_val
+                        .as_str()
+                        .ok_or_else(|| anyhow::anyhow!("non-string vector in tap {ti}"))?;
+                    let vec_f32 = crate::consensus::decode_f16le_b64(b64)
+                        .map_err(|e| anyhow::anyhow!("tap {ti} decode error: {e}"))?;
+                    entry.push((iri.clone(), vec_f32));
+                }
+            }
+        }
+
+        let spoke_names: Vec<String> = ws.spokes.iter().map(|s| s.index.clone()).collect();
+        let iris_vec: Vec<String> = pairs.iter().map(|(iri, _)| iri.clone()).collect();
+        let vectors_by_index = pan.fetch_multi_index_vectors(&spoke_names, &iris_vec);
+
+        let mut taps_data: Vec<(usize, usize, Vec<(String, Vec<f32>)>)> =
+            Vec::with_capacity(taps.len());
+        for &ti in taps {
+            let layer_idx = tap_layers.get(&ti).copied().unwrap_or(ti);
+            let anchors = by_tap.remove(&ti).unwrap_or_default();
+            taps_data.push((ti, layer_idx, anchors));
+        }
+
+        crate::compass::Krea2CompassBridge::fit_from_workspace_and_taps(
+            &self.store_slug(),
+            &axis_slug,
+            encode_url,
+            ws,
+            &vectors_by_index,
+            &taps_data,
+            pan.consensus().rotation_null_draws.max(1000),
+        )
+        .map_err(|e| anyhow::anyhow!("{e}"))
+    }
+
+    /// Generate a ready-to-render Krea2 steering payload for one or more weighted
+    /// axes of this judge store via the universal cached `Krea2CompassBridge`.
+    pub fn steer_krea2_with_bridge(
+        &self,
+        pan: &crate::vectors::PanClient,
+        bridge: &crate::compass::Krea2CompassBridge,
+        axes_spec: &str,
+        eta_override: Option<f32>,
+        taps_filter: Option<&[usize]>,
+    ) -> anyhow::Result<crate::compass::Krea2SteerPayload> {
+        let parsed = crate::compass::parse_axes_spec(
+            axes_spec,
+            eta_override.unwrap_or(crate::compass::DEFAULT_STEER_ETA),
+        )
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+
+        let mut weighted_dirs: Vec<(Vec<f32>, f32)> = Vec::with_capacity(parsed.len());
+        let mut contributions: Vec<crate::compass::SteerAxisContribution> =
+            Vec::with_capacity(parsed.len());
+
+        for (axis_slug, weight) in &parsed {
+            let probes = self.ensure_probes_for_axis(pan, axis_slug)?;
+            let best_probe = probes
+                .values()
+                .filter(|p| p.consensus_workspace().is_some())
+                .max_by_key(|p| {
+                    p.consensus_diagnostics()
+                        .map(|d| d.anchors_used)
+                        .unwrap_or(0)
+                })
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "judge '{}' has no fitted consensus probe for axis '{axis_slug}' (needs >= 32 anchors)",
+                        self.store_slug()
+                    )
+                })?;
+            let ws = best_probe
+                .consensus_workspace()
+                .ok_or_else(|| anyhow::anyhow!("consensus workspace unavailable for '{axis_slug}'"))?;
+            let u_core = best_probe
+                .mean_core_direction()
+                .ok_or_else(|| anyhow::anyhow!("mean core direction unavailable for '{axis_slug}'"))?;
+            let canonical_dir = bridge
+                .transfer_core_direction(ws, &u_core)
+                .map_err(|e| anyhow::anyhow!("axis '{axis_slug}': {e}"))?;
+
+            let trials = self
+                .trials_log
+                .read()
+                .map(|l| {
+                    l.iter()
+                        .filter(|t| canonical_axis_slug(&t.axis_id) == *axis_slug)
+                        .count()
+                })
+                .unwrap_or(0);
+
+            weighted_dirs.push((canonical_dir, *weight));
+            contributions.push(crate::compass::SteerAxisContribution {
+                axis: axis_slug.clone(),
+                weight: *weight,
+                trials,
+            });
+        }
+
+        let (blended_unit, natural_eta) = crate::compass::blend_core_directions(&weighted_dirs)
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        let final_eta = eta_override.unwrap_or(natural_eta);
+        let canonical_spec = crate::compass::format_axes_spec(&parsed);
+
+        bridge
+            .build_steer_payload(
+                &self.store_slug(),
+                contributions,
+                &canonical_spec,
+                &blended_unit,
+                final_eta,
+                taps_filter,
+                None,
+                None,
+            )
+            .map_err(|e| anyhow::anyhow!("{e}"))
+    }
+
     /// Resolve a full Pan IRI, `{org}/{store}/{id}` shorthand, or bare `<id>` into
     /// a canonical `https://subtexture.org/{org}/{store}/pan/Image/{id}` IRI.
     pub fn resolve_image_iri(&self, raw: &str, pan_store_hint: Option<&str>) -> Option<String> {

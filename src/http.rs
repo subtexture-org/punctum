@@ -113,6 +113,9 @@ pub struct App {
     pub pan_url: String,
     pub port: u16,
     pub telemetry: Telemetry2h,
+    /// Cached universal `M_core <-> Krea2` compass bridge loaded from disk or calibrated live.
+    pub krea2_bridge: std::sync::RwLock<Option<Arc<crate::compass::Krea2CompassBridge>>>,
+    pub krea2_bridge_path: std::path::PathBuf,
 }
 
 impl App {
@@ -355,9 +358,14 @@ fn validate_axis(ps: &PunctumStore, raw: Option<&str>) -> Result<String, Respons
         title = "punctumd",
         description = "Punctum — standalone non-verbal preference engine for Subtexture. Rapid 1-up/2-up/4-up choice trials, feature-space gray-zone discovery, cross-squaddie dual-baseline scoring (`globalScore` + `storePercentile`), and non-blocking forward prompt advice."
     ),
-    paths(health, whoami, list_stores, get_axes, get_status, get_consensus, get_ablation, get_master_key, get_anchors, post_krea2_calibrate, post_krea2_calibrate_live, post_rescore, get_queue, post_trial, post_reject, get_wins, get_attribution, post_attribution, post_score_text, advise, sparql_get, sparql_post),
+    paths(health, whoami, list_stores, get_krea2_bridge, post_krea2_steer_from_set, get_axes, get_status, get_consensus, get_ablation, get_master_key, get_anchors, post_krea2_calibrate, post_krea2_calibrate_live, post_krea2_bridge_calibrate, get_krea2_steer, post_rescore, get_queue, post_trial, post_reject, get_wins, get_attribution, post_attribution, post_score_text, advise, sparql_get, sparql_post),
     components(schemas(
         ErrorBody,
+        crate::compass::BridgeTapSummary,
+        crate::compass::Krea2BridgeStatus,
+        crate::compass::SteerAxisContribution,
+        crate::compass::Krea2SteerPayload,
+        Krea2SteerFromSetRequest,
         AxesResponse,
         crate::store::AxisSummary,
         StatusResponse,
@@ -432,6 +440,11 @@ pub fn router(app: Shared) -> Router {
             "/punctum/{org}/{store}/krea2/calibrate-live",
             post(post_krea2_calibrate_live),
         )
+        .route(
+            "/punctum/{org}/{store}/krea2/bridge/calibrate",
+            post(post_krea2_bridge_calibrate),
+        )
+        .route("/punctum/{org}/{store}/krea2/steer", get(get_krea2_steer))
         .route("/punctum/{org}/{store}/rescore", post(post_rescore))
         .route("/punctum/{org}/{store}/queue", get(get_queue))
         .route("/punctum/{org}/{store}/trials", post(post_trial))
@@ -456,6 +469,8 @@ pub fn router(app: Shared) -> Router {
         .route("/punctum/health", get(health))
         .route("/punctum/whoami", get(whoami))
         .route("/punctum/stores", get(list_stores))
+        .route("/punctum/krea2/bridge", get(get_krea2_bridge))
+        .route("/punctum/krea2/steer-from-set", post(post_krea2_steer_from_set))
         .route(
             "/openapi.json",
             get(move || {
@@ -495,7 +510,10 @@ async fn enforce_store_access(
         *req.method(),
         axum::http::Method::PUT | axum::http::Method::PATCH | axum::http::Method::DELETE
     ) || (*req.method() == axum::http::Method::POST
-        && matches!(tail, "trials" | "reject" | "rescore" | "score-text"));
+        && matches!(
+            tail,
+            "trials" | "reject" | "rescore" | "score-text" | "krea2/bridge/calibrate"
+        ));
 
     let mode = app.current_auth_mode();
     let owner = app.machine_owner();
@@ -1549,6 +1567,317 @@ async fn post_krea2_calibrate(
     .await;
     match res {
         Ok(Ok(report)) => Json(report).into_response(),
+        Ok(Err(e)) => error(StatusCode::BAD_REQUEST, e),
+        Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+#[derive(Deserialize, utoipa::IntoParams)]
+#[serde(rename_all = "camelCase")]
+struct Krea2SteerParams {
+    /// Comma-separated axis specs, e.g. `punctum:0.20` or `punctum:0.15,aesthetic:0.10,arousal:-0.05`.
+    #[serde(default)]
+    axes: Option<String>,
+    /// Optional explicit eta override (radians, clamped to [-0.50, 0.50]).
+    #[serde(default)]
+    eta: Option<f32>,
+    /// Optional comma-separated tap indices (default: all passing bridge taps).
+    #[serde(default)]
+    taps: Option<String>,
+}
+
+#[derive(Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+struct Krea2SteerFromSetRequest {
+    /// Explicit positive Pan image IRIs or `{org}/{store}/{id}` shorthands.
+    #[serde(default)]
+    positive_image_ids: Vec<String>,
+    /// Optional Pan ImageSet spec `{org}/{store}/{setId}` whose images form the positive set.
+    #[serde(default)]
+    positive_set: Option<String>,
+    /// Optional explicit negative Pan image IRIs to contrast against (defaults to corpus mean).
+    #[serde(default)]
+    negative_image_ids: Vec<String>,
+    /// Optional Pan ImageSet spec `{org}/{store}/{setId}` whose images form the negative set.
+    #[serde(default)]
+    negative_set: Option<String>,
+    /// Human-readable label stamped into PNG provenance (e.g. `cat+nighttime`).
+    #[serde(default)]
+    label: Option<String>,
+    /// Steering strength in radians (default 0.20, clamped to [-0.50, 0.50]).
+    #[serde(default)]
+    eta: Option<f32>,
+    /// Optional explicit tap indices (default: all passing bridge taps).
+    #[serde(default)]
+    taps: Option<Vec<usize>>,
+}
+
+#[utoipa::path(
+    get,
+    path = "/punctum/krea2/bridge",
+    tag = "attribution",
+    description = "Inspect the cached universal M_core <-> Krea2 Plato's Compass rotation bridge.",
+    responses((status = 200, body = crate::compass::Krea2BridgeStatus))
+)]
+async fn get_krea2_bridge(State(app): State<Shared>) -> Response {
+    let status = app
+        .krea2_bridge
+        .read()
+        .ok()
+        .and_then(|g| g.as_ref().map(|b| b.status()))
+        .unwrap_or_else(crate::compass::Krea2CompassBridge::uncalibrated_status);
+    Json(status).into_response()
+}
+
+#[utoipa::path(
+    post,
+    path = "/punctum/{org}/{store}/krea2/bridge/calibrate",
+    tag = "attribution",
+    params(
+        ("org" = String, Path, description = "anchor source org"),
+        ("store" = String, Path, description = "anchor source store"),
+    ),
+    request_body = Krea2CalibrateLiveRequest,
+    description = "Calibrate and persist the universal M_core <-> Krea2 rotation bridge once from this store's anchor pool so any judge, axis mix, or ad-hoc Pan set can steer Krea2 in < 2 ms.",
+    responses((status = 200, body = crate::compass::Krea2BridgeStatus), (status = 400, body = ErrorBody), (status = 404, body = ErrorBody))
+)]
+async fn post_krea2_bridge_calibrate(
+    State(app): State<Shared>,
+    Path(id): Path<(String, String)>,
+    headers: axum::http::HeaderMap,
+    Json(req): Json<Krea2CalibrateLiveRequest>,
+) -> Response {
+    let ps = match find_store(&app, &id) {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    let axis = match validate_axis(&ps, req.axis.as_deref()) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    let encode_url = req
+        .encode_url
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "http://127.0.0.1:7407/forge-neo/sdapi/v1/punctum-encode".to_string());
+    let taps = req
+        .taps
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| vec![7, 8, 9, 10]);
+    let pool = req.pool.unwrap_or_else(|| "mean".to_string());
+    let text_source = req
+        .text_source
+        .unwrap_or_else(|| "prompt_or_caption".to_string());
+    let max_anchors = req.max_anchors.unwrap_or(1500).clamp(64, 3000);
+    let batch_size = req.batch_size.unwrap_or(32).clamp(1, 64);
+    let caller_auth = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .map(String::from);
+
+    let pan = Arc::clone(&app.pan);
+    let save_path = app.krea2_bridge_path.clone();
+    let res = tokio::task::spawn_blocking(move || -> anyhow::Result<crate::compass::Krea2CompassBridge> {
+        let bridge = ps.calibrate_krea2_bridge_via_pan(
+            &pan,
+            &axis,
+            &encode_url,
+            caller_auth.as_deref(),
+            &taps,
+            &pool,
+            &text_source,
+            max_anchors,
+            batch_size,
+        )?;
+        bridge.save_to_path(&save_path)?;
+        Ok(bridge)
+    })
+    .await;
+
+    match res {
+        Ok(Ok(bridge)) => {
+            let status = bridge.status();
+            if let Ok(mut guard) = app.krea2_bridge.write() {
+                *guard = Some(Arc::new(bridge));
+            }
+            Json(status).into_response()
+        }
+        Ok(Err(e)) => error(StatusCode::BAD_REQUEST, e),
+        Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+#[utoipa::path(
+    get,
+    path = "/punctum/{org}/{store}/krea2/steer",
+    tag = "attribution",
+    params(
+        ("org" = String, Path, description = "judge org"),
+        ("store" = String, Path, description = "judge store"),
+        Krea2SteerParams
+    ),
+    description = "Generate a ready-to-render Krea2 Punctum Steer payload for one or more weighted axes of this judge using the cached universal bridge.",
+    responses((status = 200, body = crate::compass::Krea2SteerPayload), (status = 400, body = ErrorBody), (status = 404, body = ErrorBody), (status = 503, body = ErrorBody))
+)]
+async fn get_krea2_steer(
+    State(app): State<Shared>,
+    Path(id): Path<(String, String)>,
+    Query(q): Query<Krea2SteerParams>,
+) -> Response {
+    let ps = match find_store(&app, &id) {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    let Some(bridge) = app.krea2_bridge.read().ok().and_then(|g| g.clone()) else {
+        return error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Krea2 compass bridge is not calibrated yet; POST /punctum/{org}/{store}/krea2/bridge/calibrate first",
+        );
+    };
+    let axes_spec = q
+        .axes
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("punctum")
+        .to_string();
+    let taps_filter: Option<Vec<usize>> = q.taps.as_deref().map(|s| {
+        s.split(',')
+            .filter_map(|p| p.trim().parse::<usize>().ok())
+            .collect()
+    });
+    let eta = q.eta;
+    let pan = Arc::clone(&app.pan);
+    let res = tokio::task::spawn_blocking(move || {
+        ps.steer_krea2_with_bridge(&pan, &bridge, &axes_spec, eta, taps_filter.as_deref())
+    })
+    .await;
+
+    match res {
+        Ok(Ok(payload)) => Json(payload).into_response(),
+        Ok(Err(e)) => error(StatusCode::BAD_REQUEST, e),
+        Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+fn parse_set_spec(spec: &str) -> Result<(String, String, String), String> {
+    let parts: Vec<&str> = spec.trim().split('/').collect();
+    if parts.len() != 3 || parts.iter().any(|p| p.trim().is_empty()) {
+        return Err(format!(
+            "expected ImageSet spec '{{org}}/{{store}}/{{setId}}', got '{spec}'"
+        ));
+    }
+    Ok((
+        parts[0].trim().to_string(),
+        parts[1].trim().to_string(),
+        parts[2].trim().to_string(),
+    ))
+}
+
+#[utoipa::path(
+    post,
+    path = "/punctum/krea2/steer-from-set",
+    tag = "attribution",
+    request_body = Krea2SteerFromSetRequest,
+    description = "Construct an ad-hoc concept axis on the fly from any Pan image IDs or ImageSets (S+ vs S- or corpus mean) and emit a ready-to-render Krea2 steering payload via the universal bridge.",
+    responses((status = 200, body = crate::compass::Krea2SteerPayload), (status = 400, body = ErrorBody), (status = 503, body = ErrorBody))
+)]
+async fn post_krea2_steer_from_set(
+    State(app): State<Shared>,
+    Json(req): Json<Krea2SteerFromSetRequest>,
+) -> Response {
+    let Some(bridge) = app.krea2_bridge.read().ok().and_then(|g| g.clone()) else {
+        return error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Krea2 compass bridge is not calibrated yet; POST /punctum/{org}/{store}/krea2/bridge/calibrate first",
+        );
+    };
+    let pan = Arc::clone(&app.pan);
+    let res = tokio::task::spawn_blocking(move || -> anyhow::Result<crate::compass::Krea2SteerPayload> {
+        let normalize_iri = |raw: &str| -> Option<String> {
+            let trimmed = raw.trim().trim_start_matches('<').trim_end_matches('>');
+            if let Some((org, st, id)) = crate::vectors::parse_pan_image_iri(trimmed) {
+                return Some(crate::vectors::canonical_image_iri(&org, &st, &id));
+            }
+            let parts: Vec<&str> = trimmed.split('/').collect();
+            if parts.len() == 3 && !parts.iter().any(|p| p.is_empty()) {
+                return Some(crate::vectors::canonical_image_iri(parts[0], parts[1], parts[2]));
+            }
+            None
+        };
+
+        let mut pos_iris: Vec<String> = req
+            .positive_image_ids
+            .iter()
+            .filter_map(|s| normalize_iri(s))
+            .collect();
+        if let Some(ref set_spec) = req.positive_set {
+            let (org, store, set_id) =
+                parse_set_spec(set_spec).map_err(|e| anyhow::anyhow!("{e}"))?;
+            let from_set = pan.fetch_imageset_iris(&org, &store, &set_id, 1000)?;
+            pos_iris.extend(from_set);
+        }
+        pos_iris.sort();
+        pos_iris.dedup();
+        if pos_iris.is_empty() {
+            anyhow::bail!("supply positiveImageIds or positiveSet with at least one Pan image");
+        }
+
+        let mut neg_iris: Vec<String> = req
+            .negative_image_ids
+            .iter()
+            .filter_map(|s| normalize_iri(s))
+            .collect();
+        if let Some(ref set_spec) = req.negative_set {
+            let (org, store, set_id) =
+                parse_set_spec(set_spec).map_err(|e| anyhow::anyhow!("{e}"))?;
+            let from_set = pan.fetch_imageset_iris(&org, &store, &set_id, 1000)?;
+            neg_iris.extend(from_set);
+        }
+        neg_iris.sort();
+        neg_iris.dedup();
+
+        let spoke_names: Vec<String> = bridge.spokes.iter().map(|s| s.index.clone()).collect();
+        let mut all_iris = pos_iris.clone();
+        all_iris.extend(neg_iris.iter().cloned());
+        all_iris.sort();
+        all_iris.dedup();
+        let vectors_by_index = pan.fetch_multi_index_vectors(&spoke_names, &all_iris);
+
+        let (dir_unit, n_pos, n_neg) = bridge
+            .direction_from_image_vectors(&vectors_by_index, &pos_iris, &neg_iris)
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        let eta = req.eta.unwrap_or(crate::compass::DEFAULT_STEER_ETA);
+        let label = req
+            .label
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or(req.positive_set.as_deref())
+            .unwrap_or("adhoc-set")
+            .to_string();
+        let axes_spec = format!("{label}:{eta:.2}");
+
+        bridge
+            .build_steer_payload(
+                "adhoc-set",
+                vec![crate::compass::SteerAxisContribution {
+                    axis: label,
+                    weight: eta,
+                    trials: n_pos,
+                }],
+                &axes_spec,
+                &dir_unit,
+                eta,
+                req.taps.as_deref(),
+                Some(n_pos),
+                if n_neg > 0 { Some(n_neg) } else { None },
+            )
+            .map_err(|e| anyhow::anyhow!("{e}"))
+    })
+    .await;
+
+    match res {
+        Ok(Ok(payload)) => Json(payload).into_response(),
         Ok(Err(e)) => error(StatusCode::BAD_REQUEST, e),
         Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, e),
     }

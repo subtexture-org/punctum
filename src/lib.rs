@@ -5,6 +5,7 @@
 
 use std::path::PathBuf;
 
+pub mod compass;
 pub mod config;
 pub mod consensus;
 pub mod http;
@@ -54,6 +55,10 @@ pub fn log_file() -> PathBuf {
         }
     }
     state_dir().join("punctumd.log")
+}
+
+pub fn krea2_bridge_file() -> PathBuf {
+    state_dir().join("krea2-compass-bridge.json")
 }
 
 #[cfg(test)]
