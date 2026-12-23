@@ -556,11 +556,15 @@ impl PunctumStore {
         }
 
         let trials_jsonl = trials_dir.join("trials.jsonl");
+        let is_substrate_judge = parse_substrate_store_name(&name).is_some();
         let mut loaded_trials = Vec::new();
         if trials_jsonl.exists() {
             if let Ok(raw) = fs::read_to_string(&trials_jsonl) {
                 for line in raw.lines() {
-                    if let Ok(rec) = serde_json::from_str::<TrialRecord>(line) {
+                    if let Ok(mut rec) = serde_json::from_str::<TrialRecord>(line) {
+                        if is_substrate_judge {
+                            rec.is_afk = rec.decision_milliseconds.is_some_and(|ms| ms > 600_000);
+                        }
                         loaded_trials.push(rec);
                     }
                 }
