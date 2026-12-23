@@ -1437,6 +1437,7 @@ impl PunctumStore {
         }
 
         let mut judged = self.judged_iris_for_axis(&axis_slug);
+        judged.extend(pan.fetch_rejected_iris(&target_stores, 30));
         if exclude_steered {
             let steered = pan.fetch_steered_iris(&target_stores, 30);
             judged.extend(steered);
