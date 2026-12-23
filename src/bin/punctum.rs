@@ -213,14 +213,20 @@ fn find_repo_identity() -> Option<(String, String)> {
                         .map(String::from)
                 })?;
             let name = yml
-                .get("name")
-                .or_else(|| yml.get("username"))
+                .get("username")
                 .or_else(|| yml.get("squaddie"))
                 .and_then(|v| v.as_str())
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(String::from)
-                .or_else(|| dir.file_name().and_then(|n| n.to_str()).map(String::from))?;
+                .or_else(|| dir.file_name().and_then(|n| n.to_str()).map(String::from))
+                .or_else(|| {
+                    yml.get("name")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(String::from)
+                })?;
             return Some((org, name));
         }
         if !dir.pop() {
