@@ -2134,13 +2134,18 @@ impl PunctumStore {
         let axis_slug = canonical_axis_slug(axis);
         let probes = self.ensure_probes_for_axis(pan, &axis_slug)?;
         let best_probe = probes
-            .values()
-            .filter(|p| p.consensus_workspace().is_some())
-            .max_by_key(|p| {
-                p.consensus_diagnostics()
-                    .map(|d| d.anchors_used)
-                    .unwrap_or(0)
+            .iter()
+            .filter(|(_, p)| p.consensus_workspace().is_some())
+            .max_by_key(|(k, p)| {
+                (
+                    p.consensus_diagnostics()
+                        .map(|d| d.anchors_used)
+                        .unwrap_or(0),
+                    k.len(),
+                    (*k).clone(),
+                )
             })
+            .map(|(_, p)| p)
             .ok_or_else(|| anyhow::anyhow!("no active consensus probe fitted for axis '{axis_slug}'"))?;
         let ws = best_probe
             .consensus_workspace()
@@ -2186,13 +2191,18 @@ impl PunctumStore {
         let axis_slug = canonical_axis_slug(axis);
         let probes = self.ensure_probes_for_axis(pan, &axis_slug)?;
         let best_probe = probes
-            .values()
-            .filter(|p| p.consensus_workspace().is_some())
-            .max_by_key(|p| {
-                p.consensus_diagnostics()
-                    .map(|d| d.anchors_used)
-                    .unwrap_or(0)
+            .iter()
+            .filter(|(_, p)| p.consensus_workspace().is_some())
+            .max_by_key(|(k, p)| {
+                (
+                    p.consensus_diagnostics()
+                        .map(|d| d.anchors_used)
+                        .unwrap_or(0),
+                    k.len(),
+                    (*k).clone(),
+                )
             })
+            .map(|(_, p)| p)
             .ok_or_else(|| anyhow::anyhow!("no active consensus probe fitted for axis '{axis_slug}'"))?;
         let ws = best_probe
             .consensus_workspace()
@@ -2428,13 +2438,18 @@ impl PunctumStore {
         let axis_slug = canonical_axis_slug(axis);
         let probes = self.ensure_probes_for_axis(pan, &axis_slug)?;
         let best_probe = probes
-            .values()
-            .filter(|p| p.consensus_workspace().is_some())
-            .max_by_key(|p| {
-                p.consensus_diagnostics()
-                    .map(|d| d.anchors_used)
-                    .unwrap_or(0)
+            .iter()
+            .filter(|(_, p)| p.consensus_workspace().is_some())
+            .max_by_key(|(k, p)| {
+                (
+                    p.consensus_diagnostics()
+                        .map(|d| d.anchors_used)
+                        .unwrap_or(0),
+                    k.len(),
+                    (*k).clone(),
+                )
             })
+            .map(|(_, p)| p)
             .ok_or_else(|| anyhow::anyhow!("no active consensus probe fitted for axis '{axis_slug}'"))?;
         let ws = best_probe
             .consensus_workspace()
@@ -2568,13 +2583,18 @@ impl PunctumStore {
         for (axis_slug, weight) in &parsed {
             let probes = self.ensure_probes_for_axis(pan, axis_slug)?;
             let best_probe = probes
-                .values()
-                .filter(|p| p.consensus_workspace().is_some())
-                .max_by_key(|p| {
-                    p.consensus_diagnostics()
-                        .map(|d| d.anchors_used)
-                        .unwrap_or(0)
+                .iter()
+                .filter(|(_, p)| p.consensus_workspace().is_some())
+                .max_by_key(|(k, p)| {
+                    (
+                        p.consensus_diagnostics()
+                            .map(|d| d.anchors_used)
+                            .unwrap_or(0),
+                        k.len(),
+                        (*k).clone(),
+                    )
                 })
+                .map(|(_, p)| p)
                 .ok_or_else(|| {
                     anyhow::anyhow!(
                         "judge '{}' has no fitted consensus probe for axis '{axis_slug}' (needs >= 32 anchors)",
