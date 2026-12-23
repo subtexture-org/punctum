@@ -296,7 +296,7 @@ fn validate_axis(ps: &PunctumStore, raw: Option<&str>) -> Result<String, Respons
         title = "punctumd",
         description = "Punctum — standalone non-verbal preference engine for Subtexture. Rapid 1-up/2-up/4-up choice trials, feature-space gray-zone discovery, cross-squaddie dual-baseline scoring (`globalScore` + `storePercentile`), and non-blocking forward prompt advice."
     ),
-    paths(health, whoami, list_stores, get_axes, get_status, get_consensus, get_ablation, post_rescore, get_queue, post_trial, post_reject, get_wins, get_attribution, post_attribution, post_score_text, advise, sparql_get, sparql_post),
+    paths(health, whoami, list_stores, get_axes, get_status, get_consensus, get_ablation, get_master_key, get_anchors, post_krea2_calibrate, post_rescore, get_queue, post_trial, post_reject, get_wins, get_attribution, post_attribution, post_score_text, advise, sparql_get, sparql_post),
     components(schemas(
         ErrorBody,
         AxesResponse,
@@ -305,8 +305,13 @@ fn validate_axis(ps: &PunctumStore, raw: Option<&str>) -> Result<String, Respons
         crate::store::AxisStatus,
         crate::consensus::ConsensusDiagnostics,
         crate::consensus::SpokeRole,
+        crate::consensus::MasterKeyCapsule,
+        crate::consensus::ExternalSpokeCalibrationReport,
         crate::store::AblationVariantResult,
         crate::store::AblationReport,
+        AnchorsResponse,
+        ExternalAnchorInput,
+        Krea2CalibrateRequest,
         crate::store::WinsResponse,
         crate::store::WinRow,
         crate::store::DefeatedCandidate,
@@ -354,6 +359,13 @@ pub fn router(app: Shared) -> Router {
         .route("/punctum/{org}/{store}/status", get(get_status))
         .route("/punctum/{org}/{store}/consensus", get(get_consensus))
         .route("/punctum/{org}/{store}/ablation", get(get_ablation))
+        .route("/punctum/{org}/{store}/master-key", get(get_master_key))
+        .route("/punctum/{org}/{store}/anchors", get(get_anchors))
+        .route(
+            "/punctum/{org}/{store}/krea2/calibrate",
+            post(post_krea2_calibrate)
+                .layer(axum::extract::DefaultBodyLimit::max(64 * 1024 * 1024)),
+        )
         .route("/punctum/{org}/{store}/rescore", post(post_rescore))
         .route("/punctum/{org}/{store}/queue", get(get_queue))
         .route("/punctum/{org}/{store}/trials", post(post_trial))
@@ -1264,6 +1276,175 @@ async fn get_ablation(
     match res {
         Ok(Ok(report)) => Json(report).into_response(),
         Ok(Err(e)) => error(StatusCode::INTERNAL_SERVER_ERROR, e),
+        Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+#[derive(Deserialize, utoipa::IntoParams)]
+struct MasterKeyParams {
+    #[serde(default)]
+    axis: Option<String>,
+    #[serde(default)]
+    rank: Option<usize>,
+}
+
+#[derive(Deserialize, utoipa::IntoParams)]
+struct AnchorsParams {
+    #[serde(default)]
+    axis: Option<String>,
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+#[derive(Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+struct AnchorsResponse {
+    axis: String,
+    count: usize,
+    image_ids: Vec<String>,
+}
+
+#[derive(Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+struct ExternalAnchorInput {
+    image_id: String,
+    vector_f16_base64: String,
+}
+
+#[derive(Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+struct Krea2CalibrateRequest {
+    #[serde(default)]
+    axis: Option<String>,
+    spoke_name: String,
+    #[serde(default)]
+    rank: Option<usize>,
+    anchors: Vec<ExternalAnchorInput>,
+}
+
+#[utoipa::path(
+    get,
+    path = "/punctum/{org}/{store}/master-key",
+    tag = "attribution",
+    params(
+        ("org" = String, Path, description = "judge org"),
+        ("store" = String, Path, description = "judge store"),
+        MasterKeyParams
+    ),
+    description = "Extract the portable 512-byte Core Intuition Capsule and rank-r UNLOCK Master Key in M_core.",
+    responses((status = 200, body = crate::consensus::MasterKeyCapsule), (status = 400, body = ErrorBody), (status = 404, body = ErrorBody))
+)]
+async fn get_master_key(
+    State(app): State<Shared>,
+    Path(id): Path<(String, String)>,
+    Query(q): Query<MasterKeyParams>,
+) -> Response {
+    let ps = match find_store(&app, &id) {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    let axis = match validate_axis(&ps, q.axis.as_deref()) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    let rank = q.rank.unwrap_or(8).clamp(1, 12);
+    let pan = Arc::clone(&app.pan);
+    let res = tokio::task::spawn_blocking(move || ps.master_key_via_pan(&pan, &axis, rank)).await;
+    match res {
+        Ok(Ok(cap)) => Json(cap).into_response(),
+        Ok(Err(e)) => error(StatusCode::BAD_REQUEST, e),
+        Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+#[utoipa::path(
+    get,
+    path = "/punctum/{org}/{store}/anchors",
+    tag = "attribution",
+    params(
+        ("org" = String, Path, description = "judge org"),
+        ("store" = String, Path, description = "judge store"),
+        AnchorsParams
+    ),
+    description = "List unique judged image IRIs forming the anchor pool for an axis.",
+    responses((status = 200, body = AnchorsResponse), (status = 400, body = ErrorBody), (status = 404, body = ErrorBody))
+)]
+async fn get_anchors(
+    State(app): State<Shared>,
+    Path(id): Path<(String, String)>,
+    Query(q): Query<AnchorsParams>,
+) -> Response {
+    let ps = match find_store(&app, &id) {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    let axis = match validate_axis(&ps, q.axis.as_deref()) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    let limit = q.limit.unwrap_or(2500).clamp(1, 10_000);
+    let image_ids = ps.anchor_ids_for_axis(&axis, limit);
+    Json(AnchorsResponse {
+        axis,
+        count: image_ids.len(),
+        image_ids,
+    })
+    .into_response()
+}
+
+#[utoipa::path(
+    post,
+    path = "/punctum/{org}/{store}/krea2/calibrate",
+    tag = "attribution",
+    params(
+        ("org" = String, Path, description = "judge org"),
+        ("store" = String, Path, description = "judge store"),
+    ),
+    request_body = Krea2CalibrateRequest,
+    description = "Calibrate an external conditioning spoke (e.g. Krea2 Qwen3-VL-4B) onto M_core, verify 5-fold holdout + 1,000-draw rotation null + zero-render prompt duel transfer, and return the pulled-back UNLOCK steering vector.",
+    responses((status = 200, body = crate::consensus::ExternalSpokeCalibrationReport), (status = 400, body = ErrorBody), (status = 404, body = ErrorBody))
+)]
+async fn post_krea2_calibrate(
+    State(app): State<Shared>,
+    Path(id): Path<(String, String)>,
+    Json(req): Json<Krea2CalibrateRequest>,
+) -> Response {
+    let ps = match find_store(&app, &id) {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    let axis = match validate_axis(&ps, req.axis.as_deref()) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    if req.spoke_name.trim().is_empty() {
+        return error(StatusCode::BAD_REQUEST, "spokeName must not be empty");
+    }
+    let rank = req.rank.unwrap_or(8).clamp(1, 12);
+    let mut decoded: Vec<(String, Vec<f32>)> = Vec::with_capacity(req.anchors.len());
+    for a in &req.anchors {
+        let Some(iri) = ps.resolve_image_iri(&a.image_id, None) else {
+            continue;
+        };
+        match crate::consensus::decode_f16le_b64(&a.vector_f16_base64) {
+            Ok(v) => decoded.push((iri, v)),
+            Err(e) => {
+                return error(
+                    StatusCode::BAD_REQUEST,
+                    format!("anchor {}: {e}", a.image_id),
+                )
+            }
+        }
+    }
+    let spoke_name = req.spoke_name.trim().to_string();
+    let pan = Arc::clone(&app.pan);
+    let res = tokio::task::spawn_blocking(move || {
+        ps.calibrate_external_spoke_via_pan(&pan, &axis, &spoke_name, rank, &decoded)
+    })
+    .await;
+    match res {
+        Ok(Ok(report)) => Json(report).into_response(),
+        Ok(Err(e)) => error(StatusCode::BAD_REQUEST, e),
         Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
 }

@@ -257,6 +257,33 @@ impl TrainedProbe {
         self.consensus.as_ref().map(|ws| &ws.diagnostics)
     }
 
+    pub fn consensus_workspace(&self) -> Option<&ConsensusWorkspace> {
+        self.consensus.as_deref()
+    }
+
+    /// Mean `u_core` preference direction across the 5 bootstrap ensemble heads.
+    pub fn mean_core_direction(&self) -> Option<Vec<f32>> {
+        let ws = self.consensus.as_deref()?;
+        if self.consensus_heads.is_empty() || ws.core_dim == 0 {
+            return None;
+        }
+        let k = ws.core_dim;
+        let mut sum = vec![0.0_f64; k];
+        let mut count = 0_usize;
+        for ch in &self.consensus_heads {
+            if ch.u_core.len() == k {
+                for j in 0..k {
+                    sum[j] += ch.u_core[j] as f64;
+                }
+                count += 1;
+            }
+        }
+        if count == 0 {
+            return None;
+        }
+        Some(sum.iter().map(|&v| (v / (count as f64)) as f32).collect())
+    }
+
     /// Build the exact `indexes: [{ index, heads, optional?, present_bias? }]` + `bias`
     /// payload for `pand` `POST /score`.
     pub fn pan_index_heads_and_bias(&self) -> (Vec<PanIndexHeads>, Vec<f32>) {
