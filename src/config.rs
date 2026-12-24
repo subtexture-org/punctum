@@ -20,7 +20,10 @@ pub const DEFAULT_PAN_PORT: u16 = 7403;
 pub const DEFAULT_IRIS_PORT: u16 = 7406;
 
 pub const DEFAULT_PRIMARY_INDEX: &str = "qwen3-vl-embedding-2b";
+pub const DEFAULT_QWEN8B_INDEX: &str = "qwen3-vl-embedding-8b";
 pub const DEFAULT_DINO_INDEX: &str = "dinov3-vith16plus-s512-clsmean";
+pub const DEFAULT_SIGLIP2_INDEX: &str = "siglip2-so400m-patch14-384";
+pub const DEFAULT_TOPIQ_NR_INDEX: &str = "topiq-nr";
 pub const DEFAULT_COLOR_LIGHT_INDEX: &str = "color-light-craft-v1";
 pub const DEFAULT_POSE_DEPTH_INDEX: &str = "pose-depth-geo-v1";
 pub const DEFAULT_BUFFALO_PRIMARY_INDEX: &str = "buffalo-l-primary-v1";
@@ -68,11 +71,32 @@ pub fn default_embeddings() -> Vec<EmbeddingSpec> {
             raw: false,
         },
         EmbeddingSpec {
+            index: DEFAULT_QWEN8B_INDEX.into(),
+            min_coverage: 0.80,
+            l2_lambda: None,
+            optional: true,
+            raw: false,
+        },
+        EmbeddingSpec {
             index: DEFAULT_DINO_INDEX.into(),
             min_coverage: 0.80,
             l2_lambda: None,
             optional: false,
             raw: false,
+        },
+        EmbeddingSpec {
+            index: DEFAULT_SIGLIP2_INDEX.into(),
+            min_coverage: 0.80,
+            l2_lambda: None,
+            optional: true,
+            raw: false,
+        },
+        EmbeddingSpec {
+            index: DEFAULT_TOPIQ_NR_INDEX.into(),
+            min_coverage: 0.80,
+            l2_lambda: Some(0.15),
+            optional: true,
+            raw: true,
         },
         EmbeddingSpec {
             index: DEFAULT_COLOR_LIGHT_INDEX.into(),
