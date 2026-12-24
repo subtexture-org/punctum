@@ -82,11 +82,25 @@ impl Default for ConsensusConfig {
                     optional: false,
                 },
                 ConsensusSpokeSpec {
+                    name: "qwen3-vl-8b".into(),
+                    index: crate::config::DEFAULT_QWEN8B_INDEX.into(),
+                    family: "qwen3-vl".into(),
+                    role: SpokeRole::Core,
+                    optional: true,
+                },
+                ConsensusSpokeSpec {
                     name: "dinov3".into(),
                     index: crate::config::DEFAULT_DINO_INDEX.into(),
                     family: "dinov3".into(),
                     role: SpokeRole::CoreAndShell,
                     optional: false,
+                },
+                ConsensusSpokeSpec {
+                    name: "siglip2".into(),
+                    index: crate::config::DEFAULT_SIGLIP2_INDEX.into(),
+                    family: "siglip2".into(),
+                    role: SpokeRole::CoreAndShell,
+                    optional: true,
                 },
             ],
         }
