@@ -906,7 +906,7 @@ async fn service_token_caches_refreshes_once_on_401_and_authenticates_pand_and_i
         assert_eq!(vecs.len(), 1);
 
         pan_run
-            .reject_media("img-0001", None)
+            .reject_media("img-0001", None, None)
             .expect("reject_media with service token");
 
         let embedded = pan_run

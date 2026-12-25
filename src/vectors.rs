@@ -1025,13 +1025,20 @@ impl PanClient {
     }
 
     /// Mark an image `isRejected: true` in `pand` (`POST /pan/media/{media_id}/set`).
-    /// Forwards `caller_authorization` when provided; otherwise attaches `ServiceToken`.
+    /// Appends `?store={org}/{store}` when `store_slug` is provided so bare IDs
+    /// shared across stores remain unambiguous.
     pub fn reject_media(
         &self,
         media_id: &str,
+        store_slug: Option<&str>,
         caller_authorization: Option<&str>,
     ) -> Result<(), String> {
-        let pan_endpoint = format!("{}/pan/media/{media_id}/set", self.pan_url);
+        let pan_endpoint = match store_slug {
+            Some(slug) if !slug.is_empty() => {
+                format!("{}/pan/media/{media_id}/set?store={slug}", self.pan_url)
+            }
+            _ => format!("{}/pan/media/{media_id}/set", self.pan_url),
+        };
         let payload = serde_json::json!({ "isRejected": true });
         let resp = if let Some(auth) = caller_authorization {
             self.http_client()
