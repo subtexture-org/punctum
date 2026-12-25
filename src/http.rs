@@ -1166,8 +1166,11 @@ async fn post_reject(
 
         let full_iri = trimmed.to_string();
 
+        let store_slug = crate::vectors::parse_pan_image_iri(&full_iri)
+            .map(|(org, st, _)| format!("{org}/{st}"));
+
         // 1. Write `pan:isRejected true` to `pand` (single source of truth).
-        pan.reject_media(media_id, auth_header.as_deref())
+        pan.reject_media(media_id, store_slug.as_deref(), auth_header.as_deref())
             .map_err(|msg| (StatusCode::BAD_GATEWAY, msg))?;
 
         // 2. Drop any taste score entry across all axes; `pand`'s live graph already excludes it on the next `/score`.

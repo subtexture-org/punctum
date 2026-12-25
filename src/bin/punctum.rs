@@ -498,10 +498,17 @@ fn fetch_thumbnail(
     client: &reqwest::blocking::Client,
     pan_url: &str,
     media_id: &str,
+    image_iri: &str,
     token: &str,
 ) -> Result<Vec<u8>, String> {
     let base = pan_url.trim_end_matches('/');
-    let thumb_url = format!("{base}/pan/media/{media_id}?thumbnail=true");
+    let store_q = punctum::vectors::parse_pan_image_iri(image_iri)
+        .map(|(org, st, _)| format!("&store={org}/{st}"))
+        .unwrap_or_default();
+    let store_q_only = punctum::vectors::parse_pan_image_iri(image_iri)
+        .map(|(org, st, _)| format!("?store={org}/{st}"))
+        .unwrap_or_default();
+    let thumb_url = format!("{base}/pan/media/{media_id}?thumbnail=true{store_q}");
     let resp = client
         .get(&thumb_url)
         .bearer_auth(token)
@@ -514,7 +521,7 @@ fn fetch_thumbnail(
             .map_err(|e| format!("failed reading media bytes for {media_id}: {e}"));
     }
     // Fallback to full media if thumbnail isn't ready yet.
-    let full_url = format!("{base}/pan/media/{media_id}");
+    let full_url = format!("{base}/pan/media/{media_id}{store_q_only}");
     let resp2 = client
         .get(&full_url)
         .bearer_auth(token)
@@ -724,8 +731,20 @@ fn cmd_next(args: &[String]) -> Result<(), String> {
     };
     let candidates = chosen_slate.candidates;
 
-    let bytes_a = fetch_thumbnail(&client, &cfg.pan_url, &candidates[0].media_id, &token)?;
-    let bytes_b = fetch_thumbnail(&client, &cfg.pan_url, &candidates[1].media_id, &token)?;
+    let bytes_a = fetch_thumbnail(
+        &client,
+        &cfg.pan_url,
+        &candidates[0].media_id,
+        &candidates[0].image_id,
+        &token,
+    )?;
+    let bytes_b = fetch_thumbnail(
+        &client,
+        &cfg.pan_url,
+        &candidates[1].media_id,
+        &candidates[1].image_id,
+        &token,
+    )?;
 
     let out_path = opts.out.unwrap_or_else(|| {
         punctum::state_dir().join(format!("duel-{}.png", sanitize_slug(&org, &judge)))
