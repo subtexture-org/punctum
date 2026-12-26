@@ -960,6 +960,25 @@ impl PunctumStore {
         out
     }
 
+    /// Unique candidate IRIs skipped by this judge across *all* axes, ordered most-recent-first.
+    /// Prevents skipped images and their embedding-space neighborhoods from resurfacing across axes.
+    pub fn skipped_iris_all_axes(&self) -> Vec<String> {
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        if let Ok(log) = self.trials_log.read() {
+            for t in log.iter().rev() {
+                if t.trial_outcome == TrialOutcome::Skipped {
+                    for c in &t.candidates {
+                        if seen.insert(c.image_id.clone()) {
+                            out.push(c.image_id.clone());
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
     pub fn trial_count_for_axis(&self, axis: &str) -> usize {
         let target = canonical_axis_slug(axis);
         self.trials_log
@@ -1437,6 +1456,8 @@ impl PunctumStore {
         }
 
         let mut judged = self.judged_iris_for_axis(&axis_slug);
+        let skipped_all = self.skipped_iris_all_axes();
+        judged.extend(skipped_all.iter().cloned());
         judged.extend(pan.fetch_rejected_iris(&target_stores, 30));
         if exclude_steered {
             let steered = pan.fetch_steered_iris(&target_stores, 30);
@@ -1467,12 +1488,20 @@ impl PunctumStore {
                 &extra_bare_all_stores,
             ) {
                 let mut shortlist = cached_shortlist.0;
-                let shortlist_iris = cached_shortlist.1;
-                shortlist.vectors = pan.fetch_vectors_for_index_with_timeout(
+                let mut fetch_iris = cached_shortlist.1;
+                let recent_skipped: Vec<String> = skipped_all.iter().take(64).cloned().collect();
+                fetch_iris.extend(recent_skipped.iter().cloned());
+                let mut fetched = pan.fetch_vectors_for_index_with_timeout(
                     pan.primary_index(),
-                    &shortlist_iris,
+                    &fetch_iris,
                     std::time::Duration::from_millis(1500),
                 );
+                for iri in &recent_skipped {
+                    if let Some(v) = fetched.remove(iri) {
+                        shortlist.skipped_vectors.push(v);
+                    }
+                }
+                shortlist.vectors = fetched;
                 return crate::probe::sample_queue_from_shortlist(
                     &shortlist,
                     &judged,
@@ -1607,11 +1636,19 @@ impl PunctumStore {
         if shortlist_iris.is_empty() {
             return Vec::new();
         }
-        shortlist.vectors = pan.fetch_vectors_for_index_with_timeout(
+        let recent_skipped: Vec<String> = skipped_all.iter().take(64).cloned().collect();
+        shortlist_iris.extend(recent_skipped.iter().cloned());
+        let mut fetched = pan.fetch_vectors_for_index_with_timeout(
             pan.primary_index(),
             &shortlist_iris,
             std::time::Duration::from_millis(1500),
         );
+        for iri in &recent_skipped {
+            if let Some(v) = fetched.remove(iri) {
+                shortlist.skipped_vectors.push(v);
+            }
+        }
+        shortlist.vectors = fetched;
         crate::probe::sample_queue_from_shortlist(&shortlist, &judged, format, limit, has_model)
     }
 
