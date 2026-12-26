@@ -209,6 +209,9 @@ pub struct Shortlist {
     pub gray_zone: Vec<ShortlistCandidate>,
     pub random: Vec<ShortlistCandidate>,
     pub vectors: HashMap<String, Vec<f32>>,
+    /// Primary-index vectors of images previously skipped by this judge across any axis,
+    /// used to damp gray-zone sampling around skipped clusters.
+    pub skipped_vectors: Vec<Vec<f32>>,
 }
 
 pub fn uncertainty_from_mean_std(mean: f64, std: f64) -> f64 {
@@ -1996,11 +1999,28 @@ pub fn sample_queue_from_shortlist(
         idx
     };
 
+    const SKIP_NEIGHBOR_SIM_THRESHOLD: f64 = 0.72;
+    const SKIP_NEIGHBOR_DAMP_WEIGHT: f64 = 2.0;
+
     let mut gray_pool: Vec<(usize, f64)> = Vec::new();
     for c in &shortlist.gray_zone {
         let idx = push_item(c);
         if !judged_iris.contains(&c.image_iri) {
-            gray_pool.push((idx, c.uncertainty));
+            let mut eff_unc = c.uncertainty;
+            if !shortlist.skipped_vectors.is_empty() {
+                if let Some(v) = shortlist.vectors.get(&c.image_iri) {
+                    let max_skip_sim = shortlist
+                        .skipped_vectors
+                        .iter()
+                        .map(|sv| dot(v, sv) as f64)
+                        .fold(0.0_f64, f64::max);
+                    if max_skip_sim > SKIP_NEIGHBOR_SIM_THRESHOLD {
+                        eff_unc -= SKIP_NEIGHBOR_DAMP_WEIGHT
+                            * (max_skip_sim - SKIP_NEIGHBOR_SIM_THRESHOLD);
+                    }
+                }
+            }
+            gray_pool.push((idx, eff_unc));
         }
     }
 
@@ -2366,6 +2386,47 @@ mod tests {
         for s in &solos {
             assert_eq!(s.candidates.len(), 1);
         }
+    }
+
+    #[test]
+    fn gray_zone_damps_skipped_cluster_neighbors() {
+        let mut shortlist = Shortlist::default();
+        shortlist.gray_zone.push(ShortlistCandidate {
+            image_iri: "https://subtexture.org/demo/store/pan/Image/skipnear".into(),
+            mean: 0.50,
+            std: 0.25,
+            percentile: 0.50,
+            uncertainty: 0.99,
+        });
+        shortlist.gray_zone.push(ShortlistCandidate {
+            image_iri: "https://subtexture.org/demo/store/pan/Image/freshone".into(),
+            mean: 0.52,
+            std: 0.20,
+            percentile: 0.52,
+            uncertainty: 0.85,
+        });
+        shortlist.vectors.insert(
+            "https://subtexture.org/demo/store/pan/Image/skipnear".into(),
+            vec![1.0, 0.0, 0.0, 0.0],
+        );
+        shortlist.vectors.insert(
+            "https://subtexture.org/demo/store/pan/Image/freshone".into(),
+            vec![0.0, 1.0, 0.0, 0.0],
+        );
+        shortlist.skipped_vectors.push(vec![1.0, 0.0, 0.0, 0.0]);
+
+        let slates = sample_queue_from_shortlist(
+            &shortlist,
+            &HashSet::new(),
+            TrialFormat::Solo,
+            2,
+            true,
+        );
+        assert!(!slates.is_empty());
+        assert_eq!(
+            slates[0].candidates[0].image_id,
+            "https://subtexture.org/demo/store/pan/Image/freshone"
+        );
     }
 
     #[test]
