@@ -61,6 +61,10 @@ pub fn krea2_bridge_file() -> PathBuf {
     state_dir().join("krea2-compass-bridge.json")
 }
 
+pub fn text_bridge_file() -> PathBuf {
+    state_dir().join("text-compass-bridge.json")
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
