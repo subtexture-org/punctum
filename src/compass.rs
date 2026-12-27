@@ -803,6 +803,40 @@ fn fit_single_tap(
                 y_mat[(loc, c)] = matched_core[r][c];
             }
         }
+        // Guard against causal-LLM massive-activation / attention-sink outlier
+        // dimensions whose variance exceeds 3x the median active dimension:
+        // scale only those outlier coordinates down to the median scale and
+        // fold the diagonal preconditioner into `q_ext` so neither calibration
+        // row-norms nor reverse steering vectors are hijacked by sink dims.
+        let mut sigmas = vec![0.0_f64; d_ext];
+        for j in 0..d_ext {
+            let mut ss = 0.0_f64;
+            for loc in 0..m {
+                let v = xc[(loc, j)];
+                ss += v * v;
+            }
+            sigmas[j] = (ss / (m as f64)).sqrt();
+        }
+        let mut active_sigmas: Vec<f64> = sigmas.iter().copied().filter(|&s| s > 1e-12).collect();
+        active_sigmas.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let med_sigma = if active_sigmas.is_empty() {
+            0.0
+        } else {
+            active_sigmas[active_sigmas.len() / 2]
+        };
+        let mut col_scale = vec![1.0_f64; d_ext];
+        if med_sigma > 1e-12 {
+            let outlier_thresh = 3.0 * med_sigma;
+            for j in 0..d_ext {
+                if sigmas[j] > outlier_thresh {
+                    let s = med_sigma / sigmas[j];
+                    col_scale[j] = s;
+                    for loc in 0..m {
+                        xc[(loc, j)] *= s;
+                    }
+                }
+            }
+        }
         let (_, v_k) = top_k_right_singular(&xc, k_eff, 0x4B52_4541_0001 ^ (m as u64));
         if v_k.ncols() < k_eff {
             return None;
@@ -824,7 +858,15 @@ fn fit_single_tap(
         let svd = cross.svd(true, true);
         let (u, v_t) = (svd.u?, svd.v_t?);
         let r_ext = u * v_t;
-        let q_ext = r_ext * v_k.transpose();
+        let mut q_ext = r_ext * v_k.transpose();
+        for j in 0..d_ext {
+            let s = col_scale[j];
+            if (s - 1.0).abs() > 1e-12 {
+                for r in 0..k {
+                    q_ext[(r, j)] *= s;
+                }
+            }
+        }
         Some((mu, q_ext))
     };
 
@@ -1172,5 +1214,60 @@ mod tests {
         assert!((eta - 0.25).abs() < 1e-5);
         assert!((u[0] - 0.6).abs() < 1e-5);
         assert!((u[1] - 0.8).abs() < 1e-5);
+    }
+
+    #[test]
+    fn outlier_sink_dimensions_do_not_hijack_procrustes_or_steering_vector() {
+        let (ws, vectors, mut ext_anchors, dir) = make_synthetic_setup();
+        let mut rng = StdRng::seed_from_u64(0x6E44_A312);
+        // Append two massive attention-sink outlier dimensions (mean ~2500, std ~250)
+        // so raw uncentered vectors have cosine > 0.999 and raw variance is > 50,000x
+        // larger than semantic dimensions.
+        for (_, vec) in &mut ext_anchors {
+            vec.push(2500.0 + rng.gen_range(-400.0..400.0));
+            vec.push(-1800.0 + rng.gen_range(-350.0..350.0));
+        }
+        let d_total = ext_anchors[0].1.len();
+
+        let bridge = Krea2CompassBridge::fit_from_workspace_and_taps(
+            "demo/store",
+            "punctum",
+            "http://127.0.0.1:7406/percept/text-encode",
+            &ws,
+            &vectors,
+            &[(32, 32, ext_anchors)],
+            250,
+        )
+        .expect("fit bridge despite outlier dims");
+
+        assert!(bridge.taps[0].summary.passed_gate);
+        assert!(
+            bridge.taps[0].summary.holdout_cosine > 0.80,
+            "expected high semantic holdout cosine despite outlier dims, got {}",
+            bridge.taps[0].summary.holdout_cosine
+        );
+
+        let transferred = bridge
+            .transfer_core_direction(&ws, &dir)
+            .expect("transfer dir");
+        // Verify reverse steering direction (`Q_ext^T * transferred`) puts negligible
+        // energy into the two trailing outlier sink dimensions.
+        let q = &bridge.taps[0].q_ext;
+        let k = ws.core_dim;
+        let mut raw = vec![0.0_f64; d_total];
+        for r in 0..k {
+            let dr = transferred[r] as f64;
+            let row = &q[r * d_total..(r + 1) * d_total];
+            for j in 0..d_total {
+                raw[j] += row[j] as f64 * dr;
+            }
+        }
+        let total_energy: f64 = raw.iter().map(|x| x * x).sum();
+        let sink_energy = raw[d_total - 2] * raw[d_total - 2] + raw[d_total - 1] * raw[d_total - 1];
+        assert!(
+            sink_energy / total_energy < 0.01,
+            "expected <1% steering energy in sink dimensions, got {}",
+            sink_energy / total_energy
+        );
     }
 }
