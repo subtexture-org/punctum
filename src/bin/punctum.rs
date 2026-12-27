@@ -925,10 +925,157 @@ fn cmd_pick(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn cmd_store(args: &[String]) -> Result<(), String> {
+    let sub = args.first().map(String::as_str).unwrap_or("");
+    let rest = if args.len() > 1 { &args[1..] } else { &[] };
+    let mut owner = false;
+    let mut json_out = false;
+    let mut custom_path: Option<PathBuf> = None;
+    let mut positional: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < rest.len() {
+        match rest[i].as_str() {
+            "--owner" => owner = true,
+            "--json" => json_out = true,
+            "--path" => {
+                i += 1;
+                let p = rest.get(i).ok_or("--path requires a directory")?;
+                custom_path = Some(PathBuf::from(p));
+            }
+            flag if flag.starts_with('-') => {
+                return Err(format!("unknown flag for `punctum store`: {flag}"));
+            }
+            other => positional.push(other.to_string()),
+        }
+        i += 1;
+    }
+
+    let cfg = punctum::config::load_with_cli(&CliOverrides::default()).map_err(|e| e.to_string())?;
+    let client = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let base = format!("http://127.0.0.1:{}", cfg.port);
+    let token = obtain_token(owner).ok();
+
+    match sub {
+        "list" => {
+            let mut req = client.get(format!("{base}/punctum/stores"));
+            if let Some(ref t) = token {
+                req = req.bearer_auth(t);
+            }
+            let resp = req
+                .send()
+                .map_err(|e| format!("punctumd /stores failed: {e}"))?;
+            if !resp.status().is_success() {
+                let code = resp.status();
+                let body = resp.text().unwrap_or_default();
+                return Err(format!("GET /punctum/stores returned {code}: {body}"));
+            }
+            let val: Value = resp.json().map_err(|e| e.to_string())?;
+            if json_out {
+                println!("{}", serde_json::to_string_pretty(&val).unwrap_or_default());
+                return Ok(());
+            }
+            if let Some(arr) = val.as_array() {
+                for s in arr {
+                    let org = s.get("org").and_then(|v| v.as_str()).unwrap_or("?");
+                    let st = s.get("store").and_then(|v| v.as_str()).unwrap_or("?");
+                    let trials = s
+                        .get("as_of")
+                        .and_then(|a| a.get("trials"))
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0);
+                    let folder = s.get("folder").and_then(|v| v.as_str()).unwrap_or("");
+                    println!("{org}/{st:<34} {trials:>5} trials  {folder}");
+                }
+            }
+            Ok(())
+        }
+        "add" => {
+            let slug = positional
+                .first()
+                .ok_or("usage: punctum store add <org/store> [--path <DIR>] [--owner] [--json]")?;
+            let (org, store) = slug
+                .split_once('/')
+                .ok_or_else(|| format!("expected <org/store>, got {slug:?}"))?;
+            let mut body = json!({ "org": org, "store": store });
+            if let Some(p) = custom_path {
+                let abs = if p.is_absolute() {
+                    p
+                } else {
+                    std::env::current_dir()
+                        .map_err(|e| e.to_string())?
+                        .join(p)
+                };
+                body["root"] = json!(abs);
+            }
+            let tok = token.ok_or("could not obtain identity token for `punctum store add`")?;
+            let resp = client
+                .post(format!("{base}/punctum/stores"))
+                .bearer_auth(&tok)
+                .json(&body)
+                .send()
+                .map_err(|e| format!("POST /punctum/stores failed: {e}"))?;
+            if !resp.status().is_success() {
+                let code = resp.status();
+                let txt = resp.text().unwrap_or_default();
+                return Err(format!("POST /punctum/stores returned {code}: {txt}"));
+            }
+            let val: Value = resp.json().map_err(|e| e.to_string())?;
+            if json_out {
+                println!("{}", serde_json::to_string_pretty(&val).unwrap_or_default());
+            } else {
+                let created = val.get("created").and_then(|v| v.as_bool()).unwrap_or(false);
+                let folder = val.get("folder").and_then(|v| v.as_str()).unwrap_or("");
+                println!(
+                    "{} {org}/{store}  {folder}",
+                    if created { "Added" } else { "Already mounted" }
+                );
+            }
+            Ok(())
+        }
+        "remove" => {
+            let slug = positional
+                .first()
+                .ok_or("usage: punctum store remove <org/store> [--owner] [--json]")?;
+            let (org, store) = slug
+                .split_once('/')
+                .ok_or_else(|| format!("expected <org/store>, got {slug:?}"))?;
+            let tok = token.ok_or("could not obtain identity token for `punctum store remove`")?;
+            let resp = client
+                .delete(format!("{base}/punctum/stores/{org}/{store}"))
+                .bearer_auth(&tok)
+                .send()
+                .map_err(|e| format!("DELETE /punctum/stores/{org}/{store} failed: {e}"))?;
+            if !resp.status().is_success() {
+                let code = resp.status();
+                let txt = resp.text().unwrap_or_default();
+                return Err(format!("DELETE /punctum/stores/{org}/{store} returned {code}: {txt}"));
+            }
+            let val: Value = resp.json().map_err(|e| e.to_string())?;
+            if json_out {
+                println!("{}", serde_json::to_string_pretty(&val).unwrap_or_default());
+            } else {
+                let removed = val.get("removed").and_then(|v| v.as_bool()).unwrap_or(false);
+                println!(
+                    "{} {org}/{store}",
+                    if removed { "Removed" } else { "Not mounted" }
+                );
+            }
+            Ok(())
+        }
+        _ => Err(
+            "usage: punctum store list [--json] | punctum store add <org/store> [--path <DIR>] [--owner] [--json] | punctum store remove <org/store> [--owner] [--json]".to_string(),
+        ),
+    }
+}
+
 fn print_usage() {
     eprintln!(
         "usage:\n  \
          punctum start | stop | status\n  \
+         punctum store list [--json] | add <org/store> [--path <DIR>] [--owner] [--json] | remove <org/store> [--owner] [--json]\n  \
          punctum axes (--substrate <model> | --judge <org/store>) [--owner] [--json]\n  \
          punctum next (--substrate <model> | --judge <org/store>) [--axis <slug>] [--pan-store <org/store>] [--set <id>] [--owner] [--out <file>] [--json]\n  \
          punctum pick <A|B|none|skip> (--substrate <model> | --judge <org/store>) [--flag <note>] [--owner] [--json]"
@@ -943,6 +1090,7 @@ fn main() {
         "start" => start(),
         "stop" => stop(),
         "status" => status(),
+        "store" => cmd_store(rest),
         "axes" => cmd_axes(rest),
         "next" => cmd_next(rest),
         "pick" => cmd_pick(rest),

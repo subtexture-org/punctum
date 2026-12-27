@@ -2422,9 +2422,12 @@ mod tests {
             2,
             true,
         );
-        assert!(!slates.is_empty());
+        let gray_slate = slates
+            .iter()
+            .find(|s| s.sampling_strategy == SamplingStrategy::GrayZone)
+            .expect("expected a GrayZone slate");
         assert_eq!(
-            slates[0].candidates[0].image_id,
+            gray_slate.candidates[0].image_id,
             "https://subtexture.org/demo/store/pan/Image/freshone"
         );
     }
