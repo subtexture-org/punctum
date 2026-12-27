@@ -116,6 +116,9 @@ pub struct App {
     /// Cached universal `M_core <-> Krea2` compass bridge loaded from disk or calibrated live.
     pub krea2_bridge: std::sync::RwLock<Option<Arc<crate::compass::Krea2CompassBridge>>>,
     pub krea2_bridge_path: std::path::PathBuf,
+    /// Cached universal `M_core <-> Causal Text LLM` compass bridge loaded from disk or calibrated live.
+    pub text_bridge: std::sync::RwLock<Option<Arc<crate::compass::Krea2CompassBridge>>>,
+    pub text_bridge_path: std::path::PathBuf,
 }
 
 impl App {
@@ -358,7 +361,7 @@ fn validate_axis(ps: &PunctumStore, raw: Option<&str>) -> Result<String, Respons
         title = "punctumd",
         description = "Punctum — standalone non-verbal preference engine for Subtexture. Rapid 1-up/2-up/4-up choice trials, feature-space gray-zone discovery, cross-squaddie dual-baseline scoring (`globalScore` + `storePercentile`), and non-blocking forward prompt advice."
     ),
-    paths(health, whoami, list_stores, create_store, remove_store, get_krea2_bridge, post_krea2_steer_from_set, get_axes, get_status, get_consensus, get_ablation, get_master_key, get_anchors, post_krea2_calibrate, post_krea2_calibrate_live, post_krea2_bridge_calibrate, get_krea2_steer, post_rescore, get_queue, post_trial, post_reject, get_wins, get_attribution, post_attribution, post_score_text, advise, sparql_get, sparql_post),
+    paths(health, whoami, list_stores, create_store, remove_store, get_krea2_bridge, get_text_bridge, post_krea2_steer_from_set, get_axes, get_status, get_consensus, get_ablation, get_master_key, get_anchors, post_krea2_calibrate, post_krea2_calibrate_live, post_krea2_bridge_calibrate, get_krea2_steer, post_text_bridge_calibrate, get_text_steer, post_rescore, get_queue, post_trial, post_reject, get_wins, get_attribution, post_attribution, post_score_text, advise, sparql_get, sparql_post),
     components(schemas(
         ErrorBody,
         CreateStoreRequest,
@@ -448,6 +451,11 @@ pub fn router(app: Shared) -> Router {
             post(post_krea2_bridge_calibrate),
         )
         .route("/punctum/{org}/{store}/krea2/steer", get(get_krea2_steer))
+        .route(
+            "/punctum/{org}/{store}/text/bridge/calibrate",
+            post(post_text_bridge_calibrate),
+        )
+        .route("/punctum/{org}/{store}/text/steer", get(get_text_steer))
         .route("/punctum/{org}/{store}/rescore", post(post_rescore))
         .route("/punctum/{org}/{store}/queue", get(get_queue))
         .route("/punctum/{org}/{store}/trials", post(post_trial))
@@ -475,6 +483,7 @@ pub fn router(app: Shared) -> Router {
         .route("/punctum/stores/{org}/{store}", delete(remove_store))
         .route("/punctum/krea2/bridge", get(get_krea2_bridge))
         .route("/punctum/krea2/steer-from-set", post(post_krea2_steer_from_set))
+        .route("/punctum/text/bridge", get(get_text_bridge))
         .route(
             "/openapi.json",
             get(move || {
@@ -1917,6 +1926,153 @@ async fn get_krea2_steer(
         return error(
             StatusCode::SERVICE_UNAVAILABLE,
             "Krea2 compass bridge is not calibrated yet; POST /punctum/{org}/{store}/krea2/bridge/calibrate first",
+        );
+    };
+    let axes_spec = q
+        .axes
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("punctum")
+        .to_string();
+    let taps_filter: Option<Vec<usize>> = q.taps.as_deref().map(|s| {
+        s.split(',')
+            .filter_map(|p| p.trim().parse::<usize>().ok())
+            .collect()
+    });
+    let eta = q.eta;
+    let pan = Arc::clone(&app.pan);
+    let res = tokio::task::spawn_blocking(move || {
+        ps.steer_krea2_with_bridge(&pan, &bridge, &axes_spec, eta, taps_filter.as_deref())
+    })
+    .await;
+
+    match res {
+        Ok(Ok(payload)) => Json(payload).into_response(),
+        Ok(Err(e)) => error(StatusCode::BAD_REQUEST, e),
+        Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+#[utoipa::path(
+    get,
+    path = "/punctum/text/bridge",
+    tag = "attribution",
+    description = "Inspect the cached universal M_core <-> Causal Text LLM Plato's Compass rotation bridge.",
+    responses((status = 200, body = crate::compass::Krea2BridgeStatus))
+)]
+async fn get_text_bridge(State(app): State<Shared>) -> Response {
+    let status = app
+        .text_bridge
+        .read()
+        .ok()
+        .and_then(|g| g.as_ref().map(|b| b.status()))
+        .unwrap_or_else(crate::compass::Krea2CompassBridge::uncalibrated_status);
+    Json(status).into_response()
+}
+
+#[utoipa::path(
+    post,
+    path = "/punctum/{org}/{store}/text/bridge/calibrate",
+    tag = "attribution",
+    params(
+        ("org" = String, Path, description = "anchor source org"),
+        ("store" = String, Path, description = "anchor source store"),
+    ),
+    request_body = Krea2CalibrateLiveRequest,
+    description = "Calibrate and persist the universal M_core <-> Causal Text LLM rotation bridge once from this store's anchor captions so any judge can steer prose generation in < 2 ms.",
+    responses((status = 200, body = crate::compass::Krea2BridgeStatus), (status = 400, body = ErrorBody), (status = 404, body = ErrorBody))
+)]
+async fn post_text_bridge_calibrate(
+    State(app): State<Shared>,
+    Path(id): Path<(String, String)>,
+    headers: axum::http::HeaderMap,
+    Json(req): Json<Krea2CalibrateLiveRequest>,
+) -> Response {
+    let ps = match find_store(&app, &id) {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    let axis = match validate_axis(&ps, req.axis.as_deref()) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    let encode_url = req
+        .encode_url
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "http://127.0.0.1:7513/text-encode".to_string());
+    let taps = req
+        .taps
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| vec![24, 27, 30, 33]);
+    let pool = req.pool.unwrap_or_else(|| "mean".to_string());
+    let text_source = req
+        .text_source
+        .unwrap_or_else(|| "prompt_or_caption".to_string());
+    let max_anchors = req.max_anchors.unwrap_or(1500).clamp(64, 3000);
+    let batch_size = req.batch_size.unwrap_or(32).clamp(1, 64);
+    let caller_auth = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .map(String::from);
+
+    let pan = Arc::clone(&app.pan);
+    let save_path = app.text_bridge_path.clone();
+    let res = tokio::task::spawn_blocking(move || -> anyhow::Result<crate::compass::Krea2CompassBridge> {
+        let bridge = ps.calibrate_krea2_bridge_via_pan(
+            &pan,
+            &axis,
+            &encode_url,
+            caller_auth.as_deref(),
+            &taps,
+            &pool,
+            &text_source,
+            max_anchors,
+            batch_size,
+        )?;
+        bridge.save_to_path(&save_path)?;
+        Ok(bridge)
+    })
+    .await;
+
+    match res {
+        Ok(Ok(bridge)) => {
+            let status = bridge.status();
+            if let Ok(mut guard) = app.text_bridge.write() {
+                *guard = Some(Arc::new(bridge));
+            }
+            Json(status).into_response()
+        }
+        Ok(Err(e)) => error(StatusCode::BAD_REQUEST, e),
+        Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+#[utoipa::path(
+    get,
+    path = "/punctum/{org}/{store}/text/steer",
+    tag = "attribution",
+    params(
+        ("org" = String, Path, description = "judge org"),
+        ("store" = String, Path, description = "judge store"),
+        Krea2SteerParams
+    ),
+    description = "Generate a ready-to-apply Causal Text LLM steering vector map for one or more weighted axes of this judge using the cached universal text bridge.",
+    responses((status = 200, body = crate::compass::Krea2SteerPayload), (status = 400, body = ErrorBody), (status = 404, body = ErrorBody), (status = 503, body = ErrorBody))
+)]
+async fn get_text_steer(
+    State(app): State<Shared>,
+    Path(id): Path<(String, String)>,
+    Query(q): Query<Krea2SteerParams>,
+) -> Response {
+    let ps = match find_store(&app, &id) {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    let Some(bridge) = app.text_bridge.read().ok().and_then(|g| g.clone()) else {
+        return error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Text compass bridge is not calibrated yet; POST /punctum/{org}/{store}/text/bridge/calibrate first",
         );
     };
     let axes_spec = q
