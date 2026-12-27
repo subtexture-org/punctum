@@ -573,12 +573,16 @@ impl TrainedProbe {
                         }
                     }
                 }
-                (TrialFormat::Duel | TrialFormat::Trio | TrialFormat::Quad, TrialOutcome::None) => {
+                (
+                    TrialFormat::Duel | TrialFormat::Trio | TrialFormat::Quad,
+                    TrialOutcome::None | TrialOutcome::All,
+                ) => {
+                    let liked = t.trial_outcome == TrialOutcome::All;
                     for c in &t.candidates {
                         if let Some(vecs) = gather_image(&c.image_id) {
                             examples.push(MultiTrainingExample::Solo {
                                 vecs,
-                                liked: false,
+                                liked,
                                 weight: weight * 0.5,
                             });
                         }
@@ -859,12 +863,16 @@ impl TrainedProbe {
                         }
                     }
                 }
-                (TrialFormat::Duel | TrialFormat::Trio | TrialFormat::Quad, TrialOutcome::None) => {
+                (
+                    TrialFormat::Duel | TrialFormat::Trio | TrialFormat::Quad,
+                    TrialOutcome::None | TrialOutcome::All,
+                ) => {
+                    let liked = t.trial_outcome == TrialOutcome::All;
                     for c in &t.candidates {
                         if let Some(vecs) = gather_virtual(&c.image_id) {
                             examples.push(MultiTrainingExample::Solo {
                                 vecs,
-                                liked: false,
+                                liked,
                                 weight: weight * 0.5,
                             });
                         }
@@ -1230,12 +1238,16 @@ impl TrainedProbe {
                         }
                     }
                 }
-                (TrialFormat::Duel | TrialFormat::Trio | TrialFormat::Quad, TrialOutcome::None) => {
+                (
+                    TrialFormat::Duel | TrialFormat::Trio | TrialFormat::Quad,
+                    TrialOutcome::None | TrialOutcome::All,
+                ) => {
+                    let liked = t.trial_outcome == TrialOutcome::All;
                     for c in &t.candidates {
                         if let Some(vecs) = gather_virtual(&c.image_id) {
                             examples.push(MultiTrainingExample::Solo {
                                 vecs,
-                                liked: false,
+                                liked,
                                 weight: weight * 0.5,
                             });
                         }

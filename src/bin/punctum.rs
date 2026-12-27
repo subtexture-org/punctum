@@ -791,7 +791,7 @@ fn cmd_next(args: &[String]) -> Result<(), String> {
             format!("--judge {org}/{judge}")
         };
         let owner_flag = if opts.owner { " --owner" } else { "" };
-        println!("Pick:   punctum pick A|B|none|skip {flag}{owner_flag}");
+        println!("Pick:   punctum pick A|B|both|none|skip {flag}{owner_flag}");
     }
     Ok(())
 }
@@ -800,7 +800,7 @@ fn cmd_pick(args: &[String]) -> Result<(), String> {
     let (opts, pos) = parse_judge_opts(args)?;
     let choice_raw = pos
         .first()
-        .ok_or("usage: punctum pick <A|B|none|skip> (--substrate <model> | --judge <org/store>)")?
+        .ok_or("usage: punctum pick <A|B|both|none|skip> (--substrate <model> | --judge <org/store>)")?
         .trim()
         .to_ascii_lowercase();
     let (org, judge) = resolve_judge(&opts)?;
@@ -821,11 +821,12 @@ fn cmd_pick(args: &[String]) -> Result<(), String> {
             Some(active.candidates[1].image_id.clone()),
             "B",
         ),
-        "none" | "neither" => ("none", None, "none"),
+        "both" | "all" | "equal" | "up" => ("all", None, "both"),
+        "none" | "neither" | "down" => ("none", None, "none"),
         "skip" | "skipped" => ("skipped", None, "skip"),
         other => {
             return Err(format!(
-                "invalid choice {other:?}; expected A, B, none, or skip"
+                "invalid choice {other:?}; expected A, B, both, none, or skip"
             ))
         }
     };
@@ -1079,7 +1080,7 @@ fn print_usage() {
          punctum store list [--json] | add <org/store> [--path <DIR>] [--owner] [--json] | remove <org/store> [--owner] [--json]\n  \
          punctum axes (--substrate <model> | --judge <org/store>) [--owner] [--json]\n  \
          punctum next (--substrate <model> | --judge <org/store>) [--axis <slug>] [--pan-store <org/store>] [--set <id>] [--owner] [--out <file>] [--json]\n  \
-         punctum pick <A|B|none|skip> (--substrate <model> | --judge <org/store>) [--flag <note>] [--owner] [--json]"
+         punctum pick <A|B|both|none|skip> (--substrate <model> | --judge <org/store>) [--flag <note>] [--owner] [--json]"
     );
 }
 
