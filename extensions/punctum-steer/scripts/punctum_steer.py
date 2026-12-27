@@ -1,7 +1,8 @@
-"""Punctum Phase 2/3 Forge-Neo extension: Krea2 spoke encoders, UNLOCK steering, and DiT mid-block capture.
+"""Punctum Phase 2/3 Forge-Neo extension: Krea2 spoke encoders, Two-Stage UNLOCK steering, and DiT mid-block capture.
 
 Install by copying or symlinking `extensions/punctum-steer/` into `forge-neo/extensions/punctum-steer/`.
-When disabled (default) or `eta == 0.0` with no capture requested, rendering is bit-for-bit identical to stock Krea2.
+When disabled (default) or `eta == 0.0` and `_dit_eta == 0.0` with no capture requested, rendering is
+bit-for-bit identical to stock Krea2.
 
 Provides:
   1. `POST /sdapi/v1/punctum-encode` — extracts pooled Krea2 `Qwen3-VL-4B` conditioning embeddings
@@ -9,9 +10,12 @@ Provides:
      hidden dim 2560) for anchor calibration against Punctum's `M_core`.
   2. `POST /sdapi/v1/punctum-dit` — retrieves and pops opt-in mid-block `SingleStreamDiT` latent
      descriptors captured during a `txt2img` job without writing large blobs into PNG metadata.
-  3. AlwaysOnScript `"Punctum Steer"` — applies norm-preserving spherical rotation (`UNLOCK`) to
-     Krea2 positive conditioning tokens `[seq, 12, 2560]` on selected tap layer(s) before sampling,
-     and optionally captures cloned `SingleStreamDiT` block descriptors at selected steps.
+  3. AlwaysOnScript `"Punctum Steer"` — applies Stage 1 norm-preserving spherical rotation (`UNLOCK`)
+     to Krea2 positive conditioning tokens `[seq, 12, 2560]` on selected tap layer(s) before sampling,
+     optionally applies Stage 2 norm-preserving spherical rotation to mid-block `SingleStreamDiT`
+     spatial image tokens (`dit_<block>` keys, e.g. `dit_13`, `dit_19` at steps `2..5` for `S_vis`
+     visual-craft shell steering), stamps `_meta` provenance, and optionally captures cloned
+     `SingleStreamDiT` block descriptors at selected steps.
 """
 
 from __future__ import annotations
@@ -30,9 +34,10 @@ from pydantic import BaseModel, Field
 
 from modules import prompt_parser, script_callbacks, scripts, shared
 
-EXTENSION_VERSION = "0.2.0"
+EXTENSION_VERSION = "0.3.0"
 KREA2_TAP_LAYERS = [2, 5, 8, 11, 14, 17, 20, 23, 26, 29, 32, 35]
 DEFAULT_TAPS = [7, 8, 9, 10]  # layers [23, 26, 29, 32] (64%-89% depth)
+DEFAULT_DIT_STEER_STEPS = [2, 3, 4, 5]  # mid-denoising visual craft window (skip step 1 & steps 6..8)
 MAX_DIT_CAPTURES = 64
 
 _DIT_LOCK = threading.Lock()
@@ -54,6 +59,30 @@ def _pop_dit_capture(capture_id: str, pop: bool = True) -> dict[str, Any] | None
         return _DIT_CAPTURES.get(capture_id)
 
 
+def _infer_latent_hw(p, x: torch.Tensor | None) -> tuple[int, int, int, int]:
+    """Infer `(bsz, channels, lat_h, lat_w)` supporting both 4-D and Krea2 5-D `[B, C, 1, H, W]` latents."""
+    if isinstance(x, torch.Tensor) and x.ndim >= 4:
+        bsz = int(x.shape[0])
+        channels = int(x.shape[1])
+        lat_h = int(x.shape[-2])
+        lat_w = int(x.shape[-1])
+        return bsz, channels, lat_h, lat_w
+    bsz = int(getattr(p, "batch_size", 1))
+    channels = 16
+    lat_h = int(getattr(p, "height", 1024)) // 8
+    lat_w = int(getattr(p, "width", 1024)) // 8
+    return bsz, channels, lat_h, lat_w
+
+
+def _current_denoising_step(fallback_call_index: int) -> int:
+    """Return 1-indexed denoising step using Forge's sampler state when populated."""
+    state_obj = getattr(shared, "state", None)
+    raw_step = getattr(state_obj, "sampling_step", None)
+    if isinstance(raw_step, int) and raw_step >= 0:
+        return raw_step + 1
+    return fallback_call_index
+
+
 def _pool_dit_image_tokens(
     img_tokens: torch.Tensor,
     h_grid: int,
@@ -66,7 +95,7 @@ def _pool_dit_image_tokens(
     Assumes `img_tokens` is already a detached float32 copy so downstream in-place
     DiT block updates (`addcmul_`) cannot mutate it.
     """
-    bsz, imglen, dim = img_tokens.shape
+    bsz, _imglen, dim = img_tokens.shape
     grid = img_tokens.reshape(bsz, h_grid, w_grid, dim)
     g_mean = grid.mean(dim=(1, 2)).cpu().numpy()  # [B, D]
     entry: dict[str, list[str]] = {
@@ -143,31 +172,59 @@ def _spherical_steer_tokens(
     return out.to(orig_dtype)
 
 
-def _parse_steer_map(
-    vector_payload: str, tap_indices_spec: str
-) -> tuple[dict[int, torch.Tensor], dict[str, Any]]:
-    """Parse either a single f16le base64 vector + CSV tap indices or a JSON `{tap: b64}` map.
+def _parse_steer_payload(
+    vector_payload: str, tap_indices_spec: str, base_eta: float
+) -> tuple[dict[int, torch.Tensor], dict[int, torch.Tensor], float, list[int], dict[str, Any]]:
+    """Parse text-encoder taps (`0..11`), optional Stage 2 DiT taps (`dit_<block>`), and `_meta`.
 
-    An optional `"_meta"` object inside the JSON map carries provenance fields
-    (`judge`, `axes`, `digest`) stamped into Forge's PNG `parameters` chunk.
+    JSON payload supports:
+      - `"0"`..`"11"`: f16le base64 vectors for Qwen3 conditioning taps (`2560`-d)
+      - `"dit_<block>"` (e.g. `"dit_13"`, `"dit_19"`): f16le base64 vectors for `SingleStreamDiT.blocks[block]` (`6144`-d)
+      - `"_dit_eta"`: optional float override for Stage 2 total DiT steering strength (split across active DiT blocks)
+      - `"_dit_steps"`: optional 1-indexed denoising step list (default `[2, 3, 4, 5]`)
+      - `"_meta"`: optional provenance dict (`judge`, `axes`, `digest`) stamped into PNG `parameters`
+      - Any other `"_*"` metadata keys are ignored cleanly.
     """
     payload = (vector_payload or "").strip()
     if not payload:
-        return {}, {}
+        return {}, {}, 0.0, list(DEFAULT_DIT_STEER_STEPS), {}
     if payload.startswith("{"):
         parsed = json.loads(payload)
-        out: dict[int, torch.Tensor] = {}
+        text_out: dict[int, torch.Tensor] = {}
+        dit_out: dict[int, torch.Tensor] = {}
+        dit_eta_override: float | None = None
+        dit_steps: list[int] = list(DEFAULT_DIT_STEER_STEPS)
         meta: dict[str, Any] = {}
         for k, val in parsed.items():
-            if k == "_meta" and isinstance(val, dict):
+            key = str(k).strip()
+            if key == "_meta" and isinstance(val, dict):
                 meta = val
                 continue
-            if not str(k).isdigit():
+            if key == "_dit_eta":
+                dit_eta_override = float(val)
                 continue
-            idx = int(k)
-            if 0 <= idx < len(KREA2_TAP_LAYERS):
-                out[idx] = _decode_f16le_b64(str(val))
-        return out, meta
+            if key == "_dit_steps" and isinstance(val, list):
+                steps_clean = sorted({int(s) for s in val if int(s) >= 1})
+                if steps_clean:
+                    dit_steps = steps_clean
+                continue
+            if key.startswith("_"):
+                continue
+            if key.startswith("dit_") and key[4:].isdigit():
+                b_idx = int(key[4:])
+                if 0 <= b_idx < 64:
+                    dit_out[b_idx] = _decode_f16le_b64(str(val))
+                continue
+            if key.isdigit():
+                idx = int(key)
+                if 0 <= idx < len(KREA2_TAP_LAYERS):
+                    text_out[idx] = _decode_f16le_b64(str(val))
+        effective_dit_eta = (
+            dit_eta_override
+            if dit_eta_override is not None
+            else (float(base_eta) * 0.5 if dit_out else 0.0)
+        )
+        return text_out, dit_out, effective_dit_eta, dit_steps, meta
 
     vec = _decode_f16le_b64(payload)
     taps = [
@@ -178,7 +235,7 @@ def _parse_steer_map(
     taps = [t for t in taps if 0 <= t < len(KREA2_TAP_LAYERS)]
     if not taps:
         taps = [8]
-    return {t: vec for t in taps}, {}
+    return {t: vec for t in taps}, {}, 0.0, list(DEFAULT_DIT_STEER_STEPS), {}
 
 
 class PunctumSteerScript(scripts.Script):
@@ -266,13 +323,7 @@ class PunctumSteerScript(scripts.Script):
         include_std = bool(cfg.get("include_std", True))
         include_quad = bool(cfg.get("include_quad", True))
 
-        if isinstance(x, torch.Tensor) and x.ndim == 4:
-            bsz, channels, lat_h, lat_w = [int(v) for v in x.shape]
-        else:
-            bsz = int(getattr(p, "batch_size", 1))
-            channels = 16
-            lat_h = int(getattr(p, "height", 1024)) // 8
-            lat_w = int(getattr(p, "width", 1024)) // 8
+        bsz, channels, lat_h, lat_w = _infer_latent_hw(p, x)
         h_grid = (lat_h + 1) // 2
         w_grid = (lat_w + 1) // 2
         imglen = h_grid * w_grid
@@ -295,9 +346,12 @@ class PunctumSteerScript(scripts.Script):
             b_key = str(block_idx)
 
             def hook(_module, _inp, output):
-                step_num = record["totalCallsByBlock"][b_key] + 1
-                record["totalCallsByBlock"][b_key] = step_num
+                call_num = record["totalCallsByBlock"][b_key] + 1
+                record["totalCallsByBlock"][b_key] = call_num
+                step_num = _current_denoising_step(call_num)
                 if step_num not in target_steps:
+                    return
+                if str(step_num) in record["blocks"][b_key]:
                     return
                 tensor = output[0] if isinstance(output, (tuple, list)) else output
                 if not isinstance(tensor, torch.Tensor) or tensor.ndim != 3:
@@ -322,6 +376,86 @@ class PunctumSteerScript(scripts.Script):
         for b_idx in valid_blocks:
             self._dit_handles.append(blocks[b_idx].register_forward_hook(make_hook(b_idx)))
 
+    def _attach_dit_steer(
+        self,
+        p,
+        x: torch.Tensor | None,
+        dit_map: dict[int, torch.Tensor],
+        dit_eta: float,
+        dit_steps: list[int],
+    ) -> list[int]:
+        """Attach Stage 2 norm-preserving spherical rotation hooks on `SingleStreamDiT.blocks[b]`.
+
+        Rotates only the trailing `imglen = h_grid * w_grid` spatial image tokens during
+        mid-denoising `dit_steps` (default `[2, 3, 4, 5]`), leaving leading text tokens untouched
+        and splitting `dit_eta` evenly across active DiT blocks.
+        """
+        if not dit_map or abs(float(dit_eta)) < 1e-6:
+            return []
+        forge_objects = getattr(p.sd_model, "forge_objects", None)
+        unet_obj = getattr(forge_objects, "unet", None)
+        model_obj = getattr(unet_obj, "model", None)
+        dit = getattr(model_obj, "diffusion_model", None)
+        blocks = getattr(dit, "blocks", None)
+        if blocks is None or len(blocks) == 0:
+            return []
+
+        n_blocks = len(blocks)
+        valid_blocks = sorted(b for b in dit_map.keys() if 0 <= b < n_blocks)
+        target_steps = {int(s) for s in dit_steps if int(s) >= 1}
+        if not valid_blocks or not target_steps:
+            return []
+
+        _bsz, _channels, lat_h, lat_w = _infer_latent_hw(p, x)
+        h_grid = (lat_h + 1) // 2
+        w_grid = (lat_w + 1) // 2
+        imglen = h_grid * w_grid
+
+        total_clamped = max(-0.25, min(0.25, float(dit_eta)))
+        eta_per_block = total_clamped / float(len(valid_blocks))
+        calls_by_block: dict[int, int] = {b: 0 for b in valid_blocks}
+
+        def make_steer_hook(block_idx: int, v_vec: torch.Tensor):
+            def hook(_module, _inp, output):
+                call_num = calls_by_block[block_idx] + 1
+                calls_by_block[block_idx] = call_num
+                step_num = _current_denoising_step(call_num)
+                if step_num not in target_steps:
+                    return None
+                is_tuple = isinstance(output, tuple)
+                is_list = isinstance(output, list)
+                tensor = output[0] if (is_tuple or is_list) else output
+                if not isinstance(tensor, torch.Tensor) or tensor.ndim != 3:
+                    return None
+                if int(tensor.shape[1]) < imglen:
+                    return None
+                bsz, _seq_len, dim = [int(v) for v in tensor.shape]
+                if v_vec.numel() != dim:
+                    raise ValueError(
+                        f"Punctum DiT Steer vector dim {v_vec.numel()} != block {block_idx} dim {dim}"
+                    )
+                cloned = tensor.clone()
+                tail_flat = cloned[:, -imglen:, :].reshape(-1, dim)
+                steered_tail = _spherical_steer_tokens(
+                    tail_flat, v_vec, eta_per_block
+                ).reshape(bsz, imglen, dim)
+                cloned[:, -imglen:, :] = steered_tail
+                if is_tuple:
+                    return (cloned, *output[1:])
+                if is_list:
+                    out_list = list(output)
+                    out_list[0] = cloned
+                    return out_list
+                return cloned
+
+            return hook
+
+        for b_idx in valid_blocks:
+            self._dit_handles.append(
+                blocks[b_idx].register_forward_hook(make_steer_hook(b_idx, dit_map[b_idx]))
+            )
+        return valid_blocks
+
     def process_before_every_sampling(
         self,
         p,
@@ -340,66 +474,88 @@ class PunctumSteerScript(scripts.Script):
         if dit_capture_json:
             self._attach_dit_capture(p, kwargs.get("x"), dit_capture_json)
 
-        if not enabled or abs(float(eta)) < 1e-6:
-            return
-        cond_obj = kwargs.get("c")
-        if cond_obj is None:
+        if not enabled:
             return
 
-        steer_map, steer_meta = _parse_steer_map(vector_b64, tap_indices)
-        if not steer_map:
-            return
-
-        eta_clamped = max(-0.25, min(0.25, float(eta)))
-
-        def steer_tensor(t: torch.Tensor) -> torch.Tensor:
-            # Krea2 conditioning tensor shape: [seq, 12, 2560]
-            if not isinstance(t, torch.Tensor) or t.ndim != 3 or t.shape[1] != len(KREA2_TAP_LAYERS):
-                return t
-            cloned = t.clone()
-            d_hidden = cloned.shape[2]
-            for tap_idx, v in steer_map.items():
-                if v.numel() != d_hidden:
-                    raise ValueError(
-                        f"Punctum Steer vector dim {v.numel()} != Krea2 hidden dim {d_hidden}"
-                    )
-                cloned[:, tap_idx, :] = _spherical_steer_tokens(
-                    cloned[:, tap_idx, :], v, eta_clamped
-                )
-            return cloned
-
-        def rewrite_schedules(schedules: list[Any]) -> None:
-            self._schedule_backups.append((schedules, list(schedules)))
-            for idx, sc in enumerate(schedules):
-                cond = sc.cond
-                if isinstance(cond, torch.Tensor):
-                    new_cond = steer_tensor(cond)
-                    schedules[idx] = sc._replace(cond=new_cond)
-                elif isinstance(cond, dict) and "crossattn" in cond:
-                    new_dict = dict(cond)
-                    new_dict["crossattn"] = steer_tensor(cond["crossattn"])
-                    schedules[idx] = sc._replace(cond=new_dict)
-
-        if hasattr(cond_obj, "batch"):
-            for comps in cond_obj.batch:
-                for comp in comps:
-                    rewrite_schedules(comp.schedules)
-        elif isinstance(cond_obj, list):
-            for sched_list in cond_obj:
-                if isinstance(sched_list, list):
-                    rewrite_schedules(sched_list)
-
-        p.extra_generation_params["Punctum Steer Version"] = EXTENSION_VERSION
-        p.extra_generation_params["Punctum Steer Eta"] = round(eta_clamped, 4)
-        p.extra_generation_params["Punctum Steer Taps"] = ",".join(
-            str(t) for t in sorted(steer_map.keys())
+        steer_map, dit_map, dit_eta, dit_steps, steer_meta = _parse_steer_payload(
+            vector_b64, tap_indices, float(eta)
         )
-        if steer_meta.get("judge"):
-            p.extra_generation_params["Punctum Steer Judge"] = str(steer_meta["judge"])
-        if steer_meta.get("axes"):
-            p.extra_generation_params["Punctum Steer Axes"] = str(steer_meta["axes"])
-        if steer_meta.get("digest"):
-            p.extra_generation_params["Punctum Steer Digest"] = str(steer_meta["digest"])
+
+        # Stage 2: Optional S_vis visual-craft shell steering on SingleStreamDiT image tokens.
+        active_dit_blocks = self._attach_dit_steer(
+            p, kwargs.get("x"), dit_map, dit_eta, dit_steps
+        )
+        if active_dit_blocks:
+            p.extra_generation_params["Punctum DiT Steer Eta"] = round(
+                max(-0.25, min(0.25, float(dit_eta))), 4
+            )
+            p.extra_generation_params["Punctum DiT Steer Blocks"] = ",".join(
+                str(b) for b in active_dit_blocks
+            )
+            p.extra_generation_params["Punctum DiT Steer Steps"] = ",".join(
+                str(s) for s in dit_steps
+            )
+
+        # Stage 1: M_core semantic steering on Qwen3 conditioning taps.
+        stage1_applied = False
+        eta_clamped = max(-0.25, min(0.25, float(eta)))
+        if abs(float(eta)) >= 1e-6 and steer_map:
+            cond_obj = kwargs.get("c")
+            if cond_obj is not None:
+                def steer_tensor(t: torch.Tensor) -> torch.Tensor:
+                    # Krea2 conditioning tensor shape: [seq, 12, 2560]
+                    if (
+                        not isinstance(t, torch.Tensor)
+                        or t.ndim != 3
+                        or t.shape[1] != len(KREA2_TAP_LAYERS)
+                    ):
+                        return t
+                    cloned = t.clone()
+                    d_hidden = cloned.shape[2]
+                    for tap_idx, v in steer_map.items():
+                        if v.numel() != d_hidden:
+                            raise ValueError(
+                                f"Punctum Steer vector dim {v.numel()} != Krea2 hidden dim {d_hidden}"
+                            )
+                        cloned[:, tap_idx, :] = _spherical_steer_tokens(
+                            cloned[:, tap_idx, :], v, eta_clamped
+                        )
+                    return cloned
+
+                def rewrite_schedules(schedules: list[Any]) -> None:
+                    self._schedule_backups.append((schedules, list(schedules)))
+                    for idx, sc in enumerate(schedules):
+                        cond = sc.cond
+                        if isinstance(cond, torch.Tensor):
+                            new_cond = steer_tensor(cond)
+                            schedules[idx] = sc._replace(cond=new_cond)
+                        elif isinstance(cond, dict) and "crossattn" in cond:
+                            new_dict = dict(cond)
+                            new_dict["crossattn"] = steer_tensor(cond["crossattn"])
+                            schedules[idx] = sc._replace(cond=new_dict)
+
+                if hasattr(cond_obj, "batch"):
+                    for comps in cond_obj.batch:
+                        for comp in comps:
+                            rewrite_schedules(comp.schedules)
+                elif isinstance(cond_obj, list):
+                    for sched_list in cond_obj:
+                        if isinstance(sched_list, list):
+                            rewrite_schedules(sched_list)
+                stage1_applied = True
+                p.extra_generation_params["Punctum Steer Eta"] = round(eta_clamped, 4)
+                p.extra_generation_params["Punctum Steer Taps"] = ",".join(
+                    str(t) for t in sorted(steer_map.keys())
+                )
+
+        if stage1_applied or active_dit_blocks:
+            p.extra_generation_params["Punctum Steer Version"] = EXTENSION_VERSION
+            if steer_meta.get("judge"):
+                p.extra_generation_params["Punctum Steer Judge"] = str(steer_meta["judge"])
+            if steer_meta.get("axes"):
+                p.extra_generation_params["Punctum Steer Axes"] = str(steer_meta["axes"])
+            if steer_meta.get("digest"):
+                p.extra_generation_params["Punctum Steer Digest"] = str(steer_meta["digest"])
 
     def post_sample(self, p, ps, *args, **kwargs):
         self._restore_schedules()
