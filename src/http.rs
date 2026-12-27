@@ -2000,11 +2000,11 @@ async fn post_text_bridge_calibrate(
     let encode_url = req
         .encode_url
         .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| "http://127.0.0.1:7513/text-encode".to_string());
+        .unwrap_or_else(|| "http://127.0.0.1:7406/percept/text-encode".to_string());
     let taps = req
         .taps
         .filter(|v| !v.is_empty())
-        .unwrap_or_else(|| vec![24, 27, 30, 33]);
+        .unwrap_or_else(|| vec![32, 36, 40]);
     let pool = req.pool.unwrap_or_else(|| "mean".to_string());
     let text_source = req
         .text_source
