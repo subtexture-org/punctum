@@ -1010,11 +1010,11 @@ fn cmd_store(args: &[String]) -> Result<(), String> {
                 };
                 body["root"] = json!(abs);
             }
-            let tok = token.ok_or("could not obtain identity token for `punctum store add`")?;
-            let resp = client
-                .post(format!("{base}/punctum/stores"))
-                .bearer_auth(&tok)
-                .json(&body)
+            let mut req = client.post(format!("{base}/punctum/stores")).json(&body);
+            if let Some(ref tok) = token {
+                req = req.bearer_auth(tok);
+            }
+            let resp = req
                 .send()
                 .map_err(|e| format!("POST /punctum/stores failed: {e}"))?;
             if !resp.status().is_success() {
@@ -1042,10 +1042,11 @@ fn cmd_store(args: &[String]) -> Result<(), String> {
             let (org, store) = slug
                 .split_once('/')
                 .ok_or_else(|| format!("expected <org/store>, got {slug:?}"))?;
-            let tok = token.ok_or("could not obtain identity token for `punctum store remove`")?;
-            let resp = client
-                .delete(format!("{base}/punctum/stores/{org}/{store}"))
-                .bearer_auth(&tok)
+            let mut req = client.delete(format!("{base}/punctum/stores/{org}/{store}"));
+            if let Some(ref tok) = token {
+                req = req.bearer_auth(tok);
+            }
+            let resp = req
                 .send()
                 .map_err(|e| format!("DELETE /punctum/stores/{org}/{store} failed: {e}"))?;
             if !resp.status().is_success() {
