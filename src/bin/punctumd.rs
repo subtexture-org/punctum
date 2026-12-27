@@ -167,7 +167,30 @@ async fn run() -> anyhow::Result<()> {
             ),
         }
     }
-    // Discover existing standalone control judges (`base-on-<substrate>`) under `judges_dir/<org>/`.
+    // Discover existing standalone judges under `judges_dir/<org>/<store>/` and custom-rooted
+    // entries persisted in `judges_dir/stores.json`.
+    let mut mounted_keys: std::collections::HashSet<(String, String)> = stores
+        .iter()
+        .map(|s| (s.org.clone(), s.name.clone()))
+        .collect();
+    for reg in punctum::store::load_registered_judges(&judges_dir) {
+        if !punctum::store::is_safe_slug(&reg.org) || !punctum::store::is_safe_slug(&reg.store) {
+            continue;
+        }
+        if !mounted_keys.insert((reg.org.clone(), reg.store.clone())) {
+            continue;
+        }
+        match punctum::store::PunctumStore::open_substrate(
+            &reg.org,
+            &reg.store,
+            &reg.store,
+            &reg.root,
+            reg.root.clone(),
+        ) {
+            Ok(js) => stores.push(Arc::new(js)),
+            Err(e) => eprintln!("punctumd: {}/{} not opened: {e:#}", reg.org, reg.store),
+        }
+    }
     if let Ok(orgs) = std::fs::read_dir(&judges_dir) {
         for org_entry in orgs.flatten() {
             if !org_entry.path().is_dir() {
@@ -176,6 +199,9 @@ async fn run() -> anyhow::Result<()> {
             let Some(org_name) = org_entry.file_name().to_str().map(String::from) else {
                 continue;
             };
+            if !punctum::store::is_safe_slug(&org_name) {
+                continue;
+            }
             if let Ok(judges) = std::fs::read_dir(org_entry.path()) {
                 for j_entry in judges.flatten() {
                     if !j_entry.path().is_dir() {
@@ -184,7 +210,10 @@ async fn run() -> anyhow::Result<()> {
                     let Some(j_name) = j_entry.file_name().to_str().map(String::from) else {
                         continue;
                     };
-                    if punctum::store::parse_substrate_store_name(&j_name).is_none() {
+                    if !punctum::store::is_safe_slug(&j_name) {
+                        continue;
+                    }
+                    if !mounted_keys.insert((org_name.clone(), j_name.clone())) {
                         continue;
                     }
                     let data_dir = j_entry.path();

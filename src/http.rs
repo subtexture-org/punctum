@@ -17,7 +17,7 @@ use crate::vectors::PanClient;
 use axum::extract::{Path, Query, State};
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use chrono::{DateTime, FixedOffset};
 use oxigraph::model::{GraphName, NamedNode, NamedOrBlankNode};
@@ -358,9 +358,12 @@ fn validate_axis(ps: &PunctumStore, raw: Option<&str>) -> Result<String, Respons
         title = "punctumd",
         description = "Punctum — standalone non-verbal preference engine for Subtexture. Rapid 1-up/2-up/4-up choice trials, feature-space gray-zone discovery, cross-squaddie dual-baseline scoring (`globalScore` + `storePercentile`), and non-blocking forward prompt advice."
     ),
-    paths(health, whoami, list_stores, get_krea2_bridge, post_krea2_steer_from_set, get_axes, get_status, get_consensus, get_ablation, get_master_key, get_anchors, post_krea2_calibrate, post_krea2_calibrate_live, post_krea2_bridge_calibrate, get_krea2_steer, post_rescore, get_queue, post_trial, post_reject, get_wins, get_attribution, post_attribution, post_score_text, advise, sparql_get, sparql_post),
+    paths(health, whoami, list_stores, create_store, remove_store, get_krea2_bridge, post_krea2_steer_from_set, get_axes, get_status, get_consensus, get_ablation, get_master_key, get_anchors, post_krea2_calibrate, post_krea2_calibrate_live, post_krea2_bridge_calibrate, get_krea2_steer, post_rescore, get_queue, post_trial, post_reject, get_wins, get_attribution, post_attribution, post_score_text, advise, sparql_get, sparql_post),
     components(schemas(
         ErrorBody,
+        CreateStoreRequest,
+        CreateStoreResponse,
+        RemoveStoreResponse,
         crate::compass::BridgeTapSummary,
         crate::compass::Krea2BridgeStatus,
         crate::compass::SteerAxisContribution,
@@ -468,7 +471,8 @@ pub fn router(app: Shared) -> Router {
     Router::new()
         .route("/punctum/health", get(health))
         .route("/punctum/whoami", get(whoami))
-        .route("/punctum/stores", get(list_stores))
+        .route("/punctum/stores", get(list_stores).post(create_store))
+        .route("/punctum/stores/{org}/{store}", delete(remove_store))
         .route("/punctum/krea2/bridge", get(get_krea2_bridge))
         .route("/punctum/krea2/steer-from-set", post(post_krea2_steer_from_set))
         .route(
@@ -490,6 +494,9 @@ pub fn router(app: Shared) -> Router {
 
 fn parse_store_route_path(path: &str) -> Option<(String, String, &str)> {
     let rest = path.strip_prefix("/punctum/")?;
+    if rest.starts_with("stores/") {
+        return None;
+    }
     let (org, rest) = rest.split_once('/')?;
     let (store, tail) = rest.split_once('/')?;
     if org.is_empty() || store.is_empty() || tail.is_empty() {
@@ -999,6 +1006,171 @@ async fn list_stores(
         })
         .collect();
     Json(out).into_response()
+}
+
+#[derive(Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateStoreRequest {
+    pub org: String,
+    pub store: String,
+    #[serde(default)]
+    pub root: Option<String>,
+}
+
+#[derive(Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateStoreResponse {
+    pub created: bool,
+    pub org: String,
+    pub store: String,
+    pub folder: String,
+}
+
+#[derive(Serialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoveStoreResponse {
+    pub removed: bool,
+    pub org: String,
+    pub store: String,
+}
+
+#[utoipa::path(
+    post,
+    path = "/punctum/stores",
+    tag = "meta",
+    request_body = CreateStoreRequest,
+    responses((status = 201, body = CreateStoreResponse), (status = 200, body = CreateStoreResponse))
+)]
+async fn create_store(
+    State(app): State<Shared>,
+    axum::Extension(seen): axum::Extension<Seen>,
+    Json(req): Json<CreateStoreRequest>,
+) -> Response {
+    let org = req.org.trim().to_string();
+    let store = req.store.trim().to_string();
+    if !crate::store::is_safe_slug(&org) || !crate::store::is_safe_slug(&store) {
+        return error(
+            StatusCode::BAD_REQUEST,
+            format!("invalid org/store slug '{org}/{store}'; use ASCII letters, digits, '-', '_' or '.'"),
+        );
+    }
+
+    let mode = app.current_auth_mode();
+    let owner = app.machine_owner();
+    let target_id = tessera::StoreIdentity::new(&org, &store);
+    if let Err(denial) =
+        tessera::check_store_write(mode, seen.0.as_ref(), &target_id, WRITE_SCOPE, owner.as_ref())
+    {
+        return denial_response(denial);
+    }
+
+    if let Some(existing) = app.get_mounted_store(&org, &store) {
+        return (
+            StatusCode::OK,
+            Json(CreateStoreResponse {
+                created: false,
+                org,
+                store,
+                folder: existing.root.display().to_string(),
+            }),
+        )
+            .into_response();
+    }
+
+    let data_dir = req
+        .root
+        .map(|s| std::path::PathBuf::from(s.trim()))
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| app.judges_dir.join(&org).join(&store));
+
+    let mut guard = app.stores.write().unwrap_or_else(|e| e.into_inner());
+    if let Some(existing) = guard.iter().find(|s| s.org == org && s.name == store) {
+        return (
+            StatusCode::OK,
+            Json(CreateStoreResponse {
+                created: false,
+                org,
+                store,
+                folder: existing.root.display().to_string(),
+            }),
+        )
+            .into_response();
+    }
+
+    let opened = match PunctumStore::open_substrate(&org, &store, &store, &data_dir, data_dir.clone()) {
+        Ok(ps) => ps,
+        Err(e) => {
+            return error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("failed opening store {org}/{store} at {}: {e:#}", data_dir.display()),
+            );
+        }
+    };
+
+    if let Err(e) = crate::store::upsert_registered_judge(
+        &app.judges_dir,
+        crate::store::RegisteredJudgeStore {
+            org: org.clone(),
+            store: store.clone(),
+            root: data_dir.clone(),
+        },
+    ) {
+        return error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("opened store {org}/{store} but failed persisting stores.json: {e:#}"),
+        );
+    }
+
+    let folder = opened.root.display().to_string();
+    guard.push(Arc::new(opened));
+    drop(guard);
+
+    (
+        StatusCode::CREATED,
+        Json(CreateStoreResponse {
+            created: true,
+            org,
+            store,
+            folder,
+        }),
+    )
+        .into_response()
+}
+
+#[utoipa::path(
+    delete,
+    path = "/punctum/stores/{org}/{store}",
+    tag = "meta",
+    params(("org" = String, Path), ("store" = String, Path)),
+    responses((status = 200, body = RemoveStoreResponse))
+)]
+async fn remove_store(
+    State(app): State<Shared>,
+    axum::Extension(seen): axum::Extension<Seen>,
+    Path((org, store)): Path<(String, String)>,
+) -> Response {
+    let mode = app.current_auth_mode();
+    let owner = app.machine_owner();
+    let target_id = tessera::StoreIdentity::new(&org, &store);
+    if let Err(denial) =
+        tessera::check_store_write(mode, seen.0.as_ref(), &target_id, WRITE_SCOPE, owner.as_ref())
+    {
+        return denial_response(denial);
+    }
+
+    let mut guard = app.stores.write().unwrap_or_else(|e| e.into_inner());
+    let before = guard.len();
+    guard.retain(|s| !(s.org == org && s.name == store));
+    let unmounted = guard.len() < before;
+    drop(guard);
+
+    let _ = crate::store::remove_registered_judge(&app.judges_dir, &org, &store);
+    Json(RemoveStoreResponse {
+        removed: unmounted,
+        org,
+        store,
+    })
+    .into_response()
 }
 
 #[derive(Deserialize, utoipa::ToSchema)]

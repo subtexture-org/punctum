@@ -342,13 +342,76 @@ fn read_repo_access_meta(root: &Path) -> RepoAccessMeta {
     }
 }
 
-fn is_safe_slug(s: &str) -> bool {
+pub fn is_safe_slug(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 48
         && !s.contains("..")
         && s.bytes().next().is_some_and(|b| b.is_ascii_alphanumeric())
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+/// Persistent registry entry for standalone judge stores created via `POST /punctum/stores`
+/// (`<judges_dir>/stores.json`), allowing custom study roots outside `<judges_dir>/<org>/<store>`.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RegisteredJudgeStore {
+    pub org: String,
+    pub store: String,
+    pub root: PathBuf,
+}
+
+const REGISTERED_JUDGES_FILE: &str = "stores.json";
+
+pub fn load_registered_judges(judges_dir: &Path) -> Vec<RegisteredJudgeStore> {
+    let path = judges_dir.join(REGISTERED_JUDGES_FILE);
+    let Ok(text) = fs::read_to_string(&path) else {
+        return Vec::new();
+    };
+    serde_json::from_str::<Vec<RegisteredJudgeStore>>(&text).unwrap_or_default()
+}
+
+pub fn upsert_registered_judge(
+    judges_dir: &Path,
+    entry: RegisteredJudgeStore,
+) -> anyhow::Result<()> {
+    fs::create_dir_all(judges_dir)?;
+    let mut list = load_registered_judges(judges_dir);
+    if let Some(existing) = list
+        .iter_mut()
+        .find(|e| e.org == entry.org && e.store == entry.store)
+    {
+        existing.root = entry.root;
+    } else {
+        list.push(entry);
+    }
+    let path = judges_dir.join(REGISTERED_JUDGES_FILE);
+    let tmp = judges_dir.join(".stores.json.tmp");
+    fs::write(&tmp, serde_json::to_string_pretty(&list)?)?;
+    fs::rename(&tmp, &path)?;
+    Ok(())
+}
+
+pub fn remove_registered_judge(
+    judges_dir: &Path,
+    org: &str,
+    store: &str,
+) -> anyhow::Result<bool> {
+    let list = load_registered_judges(judges_dir);
+    let before = list.len();
+    let kept: Vec<RegisteredJudgeStore> = list
+        .into_iter()
+        .filter(|e| !(e.org == org && e.store == store))
+        .collect();
+    if kept.len() == before {
+        return Ok(false);
+    }
+    fs::create_dir_all(judges_dir)?;
+    let path = judges_dir.join(REGISTERED_JUDGES_FILE);
+    let tmp = judges_dir.join(".stores.json.tmp");
+    fs::write(&tmp, serde_json::to_string_pretty(&kept)?)?;
+    fs::rename(&tmp, &path)?;
+    Ok(true)
 }
 
 /// Split a substrate-qualified judge store name (`<owner>-on-<substrate>`, e.g.
@@ -3414,5 +3477,42 @@ mod tests {
             )
             .count();
         assert_eq!(rebuilt_trials, 1, "Oxigraph must recover Trial quads from durable .nq ledger");
+    }
+
+    #[test]
+    fn registered_judge_stores_roundtrip() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root_a = tmp.path().join("study/subject-1");
+        let root_b = tmp.path().join("study/subject-2");
+
+        upsert_registered_judge(
+            tmp.path(),
+            RegisteredJudgeStore {
+                org: "study".into(),
+                store: "h1".into(),
+                root: root_a.clone(),
+            },
+        )
+        .unwrap();
+        upsert_registered_judge(
+            tmp.path(),
+            RegisteredJudgeStore {
+                org: "study".into(),
+                store: "h2".into(),
+                root: root_b.clone(),
+            },
+        )
+        .unwrap();
+
+        let loaded = load_registered_judges(tmp.path());
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded[0].store, "h1");
+        assert_eq!(loaded[0].root, root_a);
+
+        assert!(remove_registered_judge(tmp.path(), "study", "h1").unwrap());
+        assert!(!remove_registered_judge(tmp.path(), "study", "h1").unwrap());
+        let after = load_registered_judges(tmp.path());
+        assert_eq!(after.len(), 1);
+        assert_eq!(after[0].store, "h2");
     }
 }
