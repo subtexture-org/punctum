@@ -41,7 +41,7 @@ from pydantic import BaseModel, Field
 
 from modules import prompt_parser, script_callbacks, scripts, shared
 
-EXTENSION_VERSION = "0.4.1"
+EXTENSION_VERSION = "0.4.2"
 KREA2_TAP_LAYERS = [2, 5, 8, 11, 14, 17, 20, 23, 26, 29, 32, 35]
 DEFAULT_TAPS = [7, 8, 9, 10]  # layers [23, 26, 29, 32] (64%-89% depth)
 DEFAULT_DIT_STEER_STEPS = [2, 3, 4, 5]  # mid-denoising visual craft window (skip step 1 & steps 6..8)
@@ -505,7 +505,6 @@ class PunctumSteerScript(scripts.Script):
         self._schedule_backups: list[tuple[list[Any], list[Any]]] = []
         self._dit_handles: list[Any] = []
         self._active_capture: dict[str, Any] | None = None
-        self._inline_override: tuple[float, str, str, str] | None = None
 
     def _restore_schedules(self) -> None:
         for sched_list, original in self._schedule_backups:
@@ -735,7 +734,7 @@ class PunctumSteerScript(scripts.Script):
         dit_capture_json="",
     ):
         """Strip `<punctum:...>` tags from prompts BEFORE text tokenization and resolve vectors."""
-        self._inline_override = None
+        setattr(p, "_punctum_inline_override", None)
         all_found: list[str] = []
 
         if isinstance(getattr(p, "prompt", None), str):
@@ -772,7 +771,10 @@ class PunctumSteerScript(scripts.Script):
         tag_body = all_found[0]
         raw_tag = f"<punctum:{tag_body}>"
         resolved_eta, resolved_json, resolved_taps = _resolve_inline_punctum_tag(tag_body)
-        self._inline_override = (resolved_eta, resolved_json, resolved_taps, raw_tag)
+        # Attach strictly to the per-job `p` object so every `n_iter` batch pass and
+        # hires-fix second pass of this job sees it, while any subsequent job's fresh `p`
+        # never inherits it even if this job aborts before `postprocess`.
+        setattr(p, "_punctum_inline_override", (resolved_eta, resolved_json, resolved_taps, raw_tag))
         p.extra_generation_params["Punctum Tag"] = raw_tag
 
     def process_before_every_sampling(
@@ -793,10 +795,7 @@ class PunctumSteerScript(scripts.Script):
         if dit_capture_json:
             self._attach_dit_capture(p, kwargs.get("x"), dit_capture_json)
 
-        # Consume and clear `_inline_override` immediately so an interrupted/errored render
-        # can never leave a stale inline override behind for the next job.
-        inline_ov = self._inline_override
-        self._inline_override = None
+        inline_ov = getattr(p, "_punctum_inline_override", None)
         if not enabled and inline_ov is not None:
             eta, vector_b64, tap_indices, _raw_tag = inline_ov
             enabled = True
@@ -887,17 +886,15 @@ class PunctumSteerScript(scripts.Script):
     def post_sample(self, p, ps, *args, **kwargs):
         self._restore_schedules()
         self._cleanup_dit_hooks(commit=True)
-        self._inline_override = None
 
     def postprocess_batch(self, p, *args, **kwargs):
         self._restore_schedules()
         self._cleanup_dit_hooks(commit=True)
-        self._inline_override = None
 
     def postprocess(self, p, processed, *args, **kwargs):
         self._restore_schedules()
         self._cleanup_dit_hooks(commit=True)
-        self._inline_override = None
+        setattr(p, "_punctum_inline_override", None)
 
 
 class PunctumEncodeRequest(BaseModel):
