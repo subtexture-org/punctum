@@ -2667,8 +2667,75 @@ impl PunctumStore {
         .map_err(|e| anyhow::anyhow!("{e}"))
     }
 
+    /// Calibrate the universal Stage 2 visual-craft shell (`S_vis` -> `SingleStreamDiT`)
+    /// Procrustes bridge from pre-captured DiT mid-block descriptors (`(block_idx, step_idx, [(iri, vec)])`).
+    pub fn calibrate_krea2_dit_shell_bridge_via_pan(
+        &self,
+        pan: &crate::vectors::PanClient,
+        axis: &str,
+        blocks_data: &[(usize, usize, Vec<(String, Vec<f32>)>)],
+    ) -> anyhow::Result<crate::compass::Krea2CompassBridge> {
+        let axis_slug = canonical_axis_slug(axis);
+        let probes = self.ensure_probes_for_axis(pan, &axis_slug)?;
+        let best_probe = probes
+            .iter()
+            .filter(|(_, p)| p.consensus_workspace().is_some())
+            .max_by_key(|(k, p)| {
+                (
+                    p.consensus_diagnostics()
+                        .map(|d| d.anchors_used)
+                        .unwrap_or(0),
+                    k.len(),
+                    (*k).clone(),
+                )
+            })
+            .map(|(_, p)| p)
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "no consensus workspace available on '{}' axis '{axis_slug}'",
+                    self.store_slug()
+                )
+            })?;
+        let ws = best_probe
+            .consensus_workspace()
+            .ok_or_else(|| anyhow::anyhow!("consensus workspace missing"))?;
+
+        let shell_spokes: Vec<String> = ws
+            .spokes
+            .iter()
+            .filter(|s| s.shell_dim > 0)
+            .map(|s| s.index.clone())
+            .collect();
+        if shell_spokes.is_empty() {
+            anyhow::bail!("consensus workspace has no CoreAndShell visual residual spoke");
+        }
+        let mut all_iris: Vec<String> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for (_, _, anchors) in blocks_data {
+            for (iri, _) in anchors {
+                if seen.insert(iri.clone()) {
+                    all_iris.push(iri.clone());
+                }
+            }
+        }
+        let vectors_by_index = pan.fetch_multi_index_vectors(&shell_spokes, &all_iris);
+
+        crate::compass::Krea2CompassBridge::fit_shell_from_workspace_and_taps(
+            &self.store_slug(),
+            &axis_slug,
+            "SingleStreamDiT.blocks",
+            ws,
+            &vectors_by_index,
+            blocks_data,
+            pan.consensus().rotation_null_draws.max(1000),
+        )
+        .map_err(|e| anyhow::anyhow!("{e}"))
+    }
+
     /// Generate a ready-to-render Krea2 steering payload for one or more weighted
-    /// axes of this judge store via the universal cached `Krea2CompassBridge`.
+    /// axes of this judge store via the universal cached `Krea2CompassBridge`
+    /// (plus optional Stage 2 `S_vis` DiT shell steering when `dit_bridge` is supplied).
+    #[allow(clippy::too_many_arguments)]
     pub fn steer_krea2_with_bridge(
         &self,
         pan: &crate::vectors::PanClient,
@@ -2677,6 +2744,23 @@ impl PunctumStore {
         eta_override: Option<f32>,
         taps_filter: Option<&[usize]>,
     ) -> anyhow::Result<crate::compass::Krea2SteerPayload> {
+        self.steer_krea2_two_stage(pan, bridge, None, axes_spec, eta_override, taps_filter, None, None)
+    }
+
+    /// Two-Stage Krea2 steering: Stage 1 (`M_core` -> Qwen3 text taps) + optional
+    /// Stage 2 (`S_vis` orthogonal `DINOv3` residual -> `SingleStreamDiT` spatial blocks).
+    #[allow(clippy::too_many_arguments)]
+    pub fn steer_krea2_two_stage(
+        &self,
+        pan: &crate::vectors::PanClient,
+        bridge: &crate::compass::Krea2CompassBridge,
+        dit_bridge: Option<&crate::compass::Krea2CompassBridge>,
+        axes_spec: &str,
+        eta_override: Option<f32>,
+        taps_filter: Option<&[usize]>,
+        dit_eta_override: Option<f32>,
+        dit_blocks_filter: Option<&[usize]>,
+    ) -> anyhow::Result<crate::compass::Krea2SteerPayload> {
         let parsed = crate::compass::parse_axes_spec(
             axes_spec,
             eta_override.unwrap_or(crate::compass::DEFAULT_STEER_ETA),
@@ -2684,8 +2768,12 @@ impl PunctumStore {
         .map_err(|e| anyhow::anyhow!("{e}"))?;
 
         let mut weighted_dirs: Vec<(Vec<f32>, f32)> = Vec::with_capacity(parsed.len());
+        let mut weighted_shell_dirs: Vec<(Vec<f32>, f32)> = Vec::new();
         let mut contributions: Vec<crate::compass::SteerAxisContribution> =
             Vec::with_capacity(parsed.len());
+        let shell_spoke_idx = dit_bridge
+            .and_then(|db| db.spokes.first())
+            .map(|s| s.index.as_str());
 
         for (axis_slug, weight) in &parsed {
             let probes = self.ensure_probes_for_axis(pan, axis_slug)?;
@@ -2718,6 +2806,15 @@ impl PunctumStore {
                 .transfer_core_direction(ws, &u_core)
                 .map_err(|e| anyhow::anyhow!("axis '{axis_slug}': {e}"))?;
 
+            if let (Some(db), Some(sp_idx)) = (dit_bridge, shell_spoke_idx) {
+                if let Some(native_shell) = best_probe.mean_visual_shell_native_direction(sp_idx) {
+                    if let Ok(canon_shell) = db.project_native_spoke_direction(sp_idx, &native_shell)
+                    {
+                        weighted_shell_dirs.push((canon_shell, *weight));
+                    }
+                }
+            }
+
             let trials = self
                 .trials_log
                 .read()
@@ -2741,7 +2838,7 @@ impl PunctumStore {
         let final_eta = eta_override.unwrap_or(natural_eta);
         let canonical_spec = crate::compass::format_axes_spec(&parsed);
 
-        bridge
+        let mut payload = bridge
             .build_steer_payload(
                 &self.store_slug(),
                 contributions,
@@ -2752,7 +2849,27 @@ impl PunctumStore {
                 None,
                 None,
             )
-            .map_err(|e| anyhow::anyhow!("{e}"))
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+
+        if let Some(db) = dit_bridge {
+            let effective_dit_eta = dit_eta_override.unwrap_or(0.08);
+            if effective_dit_eta.abs() >= 1e-6 && !weighted_shell_dirs.is_empty() {
+                if let Ok((blended_shell_unit, _)) =
+                    crate::compass::blend_core_directions(&weighted_shell_dirs)
+                {
+                    // Attach Stage 2 DiT taps if at least one block passes gate (or explicit blocks requested).
+                    let _ = db.attach_dit_shell(
+                        &mut payload,
+                        &blended_shell_unit,
+                        effective_dit_eta,
+                        dit_blocks_filter,
+                        None,
+                    );
+                }
+            }
+        }
+
+        Ok(payload)
     }
 
     /// Resolve a full Pan IRI, `{org}/{store}/{id}` shorthand, or bare `<id>` into

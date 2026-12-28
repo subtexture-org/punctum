@@ -267,6 +267,8 @@ async fn permissive_vs_enforced_auth_gates_and_stores_redaction() {
         telemetry: Telemetry2h::new(),
         krea2_bridge: RwLock::new(None),
         krea2_bridge_path: tmp.path().join("krea2-compass-bridge.json"),
+        dit_bridge: RwLock::new(None),
+        dit_bridge_path: tmp.path().join("krea2-dit-bridge.json"),
         text_bridge: RwLock::new(None),
         text_bridge_path: tmp.path().join("text-compass-bridge.json"),
     });

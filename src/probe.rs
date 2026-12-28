@@ -288,6 +288,58 @@ impl TrainedProbe {
         Some(sum.iter().map(|&v| (v / (count as f64)) as f32).collect())
     }
 
+    /// Mean orthogonal visual-craft residual preference direction (`S_vis`) in the
+    /// native coordinates of `spoke_index` (e.g. `dinov3-vith16plus-s512-clsmean`)
+    /// across the 5 bootstrap ensemble heads.
+    pub fn mean_visual_shell_native_direction(&self, spoke_index: &str) -> Option<Vec<f32>> {
+        let ws = self.consensus.as_deref()?;
+        let si = ws.spokes.iter().position(|s| s.index == spoke_index)?;
+        let sp = &ws.spokes[si];
+        let d_native = sp.native_dim;
+        if self.consensus_heads.is_empty() || d_native == 0 {
+            return None;
+        }
+        let mut shell_offset = 0_usize;
+        for prev in &ws.spokes[..si] {
+            shell_offset += prev.shell_dim;
+        }
+
+        let mut sum = vec![0.0_f64; d_native];
+        let mut count = 0_usize;
+        for ch in &self.consensus_heads {
+            if ch.spectral_lossless {
+                if let Some(resid) = ch.u_spoke_resids.get(si).filter(|v| v.len() == d_native) {
+                    for j in 0..d_native {
+                        sum[j] += resid[j] as f64;
+                    }
+                    count += 1;
+                }
+            } else if sp.shell_dim > 0
+                && ch.u_shell.len() >= shell_offset + sp.shell_dim
+                && sp.w_shell.len() == sp.shell_dim * d_native
+            {
+                let sl = &ch.u_shell[shell_offset..shell_offset + sp.shell_dim];
+                for r in 0..sp.shell_dim {
+                    let wr = sl[r] as f64;
+                    let row = &sp.w_shell[r * d_native..(r + 1) * d_native];
+                    for j in 0..d_native {
+                        sum[j] += wr * (row[j] as f64);
+                    }
+                }
+                count += 1;
+            }
+        }
+        if count == 0 {
+            return None;
+        }
+        let avg: Vec<f32> = sum.iter().map(|&v| (v / (count as f64)) as f32).collect();
+        let norm: f64 = avg.iter().map(|&v| (v as f64) * (v as f64)).sum::<f64>().sqrt();
+        if norm <= 1e-12 {
+            return None;
+        }
+        Some(avg)
+    }
+
     /// Build the exact `indexes: [{ index, heads, optional?, present_bias? }]` + `bias`
     /// payload for `pand` `POST /score`.
     pub fn pan_index_heads_and_bias(&self) -> (Vec<PanIndexHeads>, Vec<f32>) {

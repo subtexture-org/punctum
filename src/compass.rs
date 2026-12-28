@@ -89,6 +89,12 @@ pub struct Krea2SteerPayload {
     pub positive_matched: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub negative_matched: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dit_eta: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dit_blocks: Option<Vec<usize>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dit_bridge_digest: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -251,6 +257,73 @@ impl Krea2CompassBridge {
             source_axis: source_axis.to_string(),
             encode_url: encode_url.to_string(),
             core_dim: k,
+            anchors_matched: max_matched,
+            spokes,
+            taps: fitted_taps,
+        })
+    }
+
+    /// Fit a universal Stage 2 visual-craft shell (`S_vis`) DiT bridge from the
+    /// `CoreAndShell` spoke (orthogonal `DINOv3` residual `W_shell`) onto mid-block
+    /// `SingleStreamDiT` spatial image-token descriptors (`blocks`, e.g. `13, 19`).
+    pub fn fit_shell_from_workspace_and_taps(
+        source_store: &str,
+        source_axis: &str,
+        encode_url: &str,
+        ws: &ConsensusWorkspace,
+        vectors_by_index: &HashMap<String, HashMap<String, Vec<f32>>>,
+        taps_data: &[(usize, usize, Vec<(String, Vec<f32>)>)],
+        null_draws: usize,
+    ) -> Result<Self, String> {
+        if taps_data.is_empty() {
+            return Err("no DiT block anchor sets supplied".into());
+        }
+        let sp = ws
+            .spokes
+            .iter()
+            .find(|s| s.shell_dim > 0 && s.w_shell.len() == s.shell_dim * s.native_dim)
+            .ok_or_else(|| {
+                "workspace has no fitted CoreAndShell visual residual spoke (w_shell)".to_string()
+            })?;
+        let k_shell = sp.shell_dim;
+        let dino_map = vectors_by_index
+            .get(&sp.index)
+            .ok_or_else(|| format!("missing Pan vectors for visual shell spoke '{}'", sp.index))?;
+
+        let mut fitted_taps: Vec<DecodedBridgeTap> = Vec::with_capacity(taps_data.len());
+        let mut max_matched = 0_usize;
+
+        for (block_index, step_index, ext_anchors) in taps_data {
+            let (tap, matched) = fit_single_shell_tap(
+                sp,
+                dino_map,
+                *block_index,
+                *step_index,
+                ext_anchors,
+                null_draws,
+            )?;
+            max_matched = max_matched.max(matched);
+            fitted_taps.push(tap);
+        }
+        fitted_taps.sort_by_key(|t| t.summary.tap_index);
+
+        let spokes = vec![DecodedBridgeSpoke {
+            index: sp.index.clone(),
+            native_dim: sp.native_dim,
+            family_weight: 1.0,
+            mean: sp.mean.clone(),
+            q_core: sp.w_shell.clone(),
+        }];
+        let digest = compute_bridge_digest(k_shell, &spokes, &fitted_taps);
+
+        Ok(Self {
+            version: COMPASS_BRIDGE_VERSION.to_string(),
+            created_at: chrono::Local::now().to_rfc3339(),
+            bridge_digest: digest,
+            source_store: source_store.to_string(),
+            source_axis: source_axis.to_string(),
+            encode_url: encode_url.to_string(),
+            core_dim: k_shell,
             anchors_matched: max_matched,
             spokes,
             taps: fitted_taps,
@@ -422,6 +495,41 @@ impl Krea2CompassBridge {
             return Err("transferred core direction collapsed to zero".into());
         }
         Ok(d_canon.iter().map(|&x| (x / norm) as f32).collect())
+    }
+
+    /// Project a judge's native-coordinate visual-shell residual direction
+    /// (e.g. `2560`-D orthogonal `DINOv3` residual) into this shell bridge's
+    /// canonical `S_vis` basis (`W_shell * r_native`, unit-normalized).
+    pub fn project_native_spoke_direction(
+        &self,
+        spoke_index: &str,
+        native_dir: &[f32],
+    ) -> Result<Vec<f32>, String> {
+        let sp = self
+            .spokes
+            .iter()
+            .find(|s| s.index == spoke_index && s.native_dim == native_dir.len())
+            .ok_or_else(|| {
+                format!(
+                    "shell bridge has no spoke '{}' matching dim {}",
+                    spoke_index,
+                    native_dir.len()
+                )
+            })?;
+        let mut z = vec![0.0_f64; self.core_dim];
+        for r in 0..self.core_dim {
+            let row = &sp.q_core[r * sp.native_dim..(r + 1) * sp.native_dim];
+            let mut acc = 0.0_f64;
+            for j in 0..sp.native_dim {
+                acc += (row[j] as f64) * (native_dir[j] as f64);
+            }
+            z[r] = acc;
+        }
+        let norm = z.iter().map(|&x| x * x).sum::<f64>().sqrt();
+        if norm <= 1e-12 {
+            return Err("projected visual shell direction collapsed to zero".into());
+        }
+        Ok(z.iter().map(|&x| (x / norm) as f32).collect())
     }
 
     /// Project a single image's multi-spoke Pan vectors into this bridge's
@@ -646,7 +754,81 @@ impl Krea2CompassBridge {
             alwayson_scripts,
             positive_matched,
             negative_matched,
+            dit_eta: None,
+            dit_blocks: None,
+            dit_bridge_digest: None,
         })
+    }
+
+    /// Attach Stage 2 `S_vis` DiT spatial image-token steering vectors (`dit_<block>`,
+    /// `_dit_eta`, `_dit_steps`) directly into an existing Stage 1 `Krea2SteerPayload`.
+    pub fn attach_dit_shell(
+        &self,
+        payload: &mut Krea2SteerPayload,
+        d_shell_unit: &[f32],
+        dit_eta: f32,
+        blocks_filter: Option<&[usize]>,
+        dit_steps: Option<&[usize]>,
+    ) -> Result<(), String> {
+        let eta_clamped = dit_eta.clamp(-0.25, 0.25);
+        if eta_clamped.abs() < 1e-6 {
+            return Ok(());
+        }
+        let block_vecs = self.pullback_taps(d_shell_unit, blocks_filter)?;
+        let mut parsed: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_str(&payload.vector_map_json)
+                .map_err(|e| format!("invalid vectorMapJson: {e}"))?;
+
+        let mut hasher = Sha256::new();
+        hasher.update(payload.steer_digest.as_bytes());
+        hasher.update(self.bridge_digest.as_bytes());
+        hasher.update(eta_clamped.to_le_bytes());
+
+        let mut active_blocks = Vec::with_capacity(block_vecs.len());
+        for (bi, vec) in &block_vecs {
+            active_blocks.push(*bi);
+            let b64 = encode_f16le_b64(vec);
+            hasher.update(bi.to_le_bytes());
+            hasher.update(b64.as_bytes());
+            parsed.insert(format!("dit_{bi}"), serde_json::Value::String(b64));
+        }
+        let rounded_eta = (eta_clamped as f64 * 10_000.0).round() / 10_000.0;
+        let steps_vec: Vec<usize> = dit_steps
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_vec())
+            .unwrap_or_else(|| vec![2, 3, 4, 5]);
+        parsed.insert("_dit_eta".to_string(), serde_json::json!(rounded_eta));
+        parsed.insert("_dit_steps".to_string(), serde_json::json!(steps_vec));
+
+        let combined_digest = format!("{:x}", hasher.finalize())[..12].to_string();
+        if let Some(serde_json::Value::Object(meta)) = parsed.get_mut("_meta") {
+            meta.insert(
+                "digest".to_string(),
+                serde_json::Value::String(combined_digest.clone()),
+            );
+            meta.insert(
+                "ditBridgeDigest".to_string(),
+                serde_json::Value::String(self.bridge_digest.clone()),
+            );
+        }
+
+        let new_json = serde_json::Value::Object(parsed).to_string();
+        if let Some(args) = payload
+            .alwayson_scripts
+            .get_mut("Punctum Steer")
+            .and_then(|ps| ps.get_mut("args"))
+            .and_then(serde_json::Value::as_array_mut)
+        {
+            if args.len() >= 3 {
+                args[2] = serde_json::Value::String(new_json.clone());
+            }
+        }
+        payload.vector_map_json = new_json;
+        payload.steer_digest = combined_digest;
+        payload.dit_eta = Some(rounded_eta as f32);
+        payload.dit_blocks = Some(active_blocks);
+        payload.dit_bridge_digest = Some(self.bridge_digest.clone());
+        Ok(())
     }
 }
 
@@ -949,6 +1131,237 @@ fn fit_single_tap(
             summary: BridgeTapSummary {
                 tap_index,
                 layer_index,
+                native_dim: d_ext,
+                effective_rank: k_eff,
+                holdout_cosine,
+                rotation_null_p,
+                passed_gate,
+            },
+            q_ext: q_ext_flat,
+        },
+        n,
+    ))
+}
+
+fn fit_single_shell_tap(
+    sp: &crate::consensus::FittedSpoke,
+    dino_map: &HashMap<String, Vec<f32>>,
+    block_index: usize,
+    step_index: usize,
+    ext_anchors: &[(String, Vec<f32>)],
+    null_draws: usize,
+) -> Result<(DecodedBridgeTap, usize), String> {
+    let k = sp.shell_dim;
+    if ext_anchors.is_empty() {
+        return Err(format!("DiT block {block_index}: no external anchors supplied"));
+    }
+    let d_ext = ext_anchors[0].1.len();
+    if d_ext < 4 || ext_anchors.iter().any(|(_, v)| v.len() != d_ext) {
+        return Err(format!(
+            "DiT block {block_index}: inconsistent external vector dimensions"
+        ));
+    }
+
+    let mut matched_ext: Vec<&[f32]> = Vec::new();
+    let mut matched_shell: Vec<Vec<f64>> = Vec::new();
+    let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+
+    for (iri, v_ext) in ext_anchors {
+        if !seen.insert(iri.as_str()) {
+            continue;
+        }
+        let Some(v_dino) = dino_map.get(iri).filter(|v| v.len() == sp.native_dim) else {
+            continue;
+        };
+        let mut zs = vec![0.0_f64; k];
+        for r in 0..k {
+            let row = &sp.w_shell[r * sp.native_dim..(r + 1) * sp.native_dim];
+            let mut acc = 0.0_f64;
+            for j in 0..sp.native_dim {
+                acc += (row[j] as f64) * ((v_dino[j] - sp.mean[j]) as f64);
+            }
+            zs[r] = acc;
+        }
+        let norm = zs.iter().map(|&x| x * x).sum::<f64>().sqrt();
+        if norm > 1e-9 {
+            matched_ext.push(v_ext.as_slice());
+            matched_shell.push(zs.iter().map(|&x| x / norm).collect());
+        }
+    }
+
+    let n = matched_ext.len();
+    if n < 32 {
+        return Err(format!(
+            "DiT block {block_index}: only {n} external anchors matched Pan DINOv3 vectors (need at least 32)"
+        ));
+    }
+    let k_eff = k.min(d_ext).min((n / 8).max(8)).min(n.saturating_sub(2));
+
+    let fit_subset = |rows: &[usize]| -> Option<(Vec<f64>, DMatrix<f64>)> {
+        let m = rows.len();
+        if m <= k_eff + 1 {
+            return None;
+        }
+        let mut mu = vec![0.0_f64; d_ext];
+        for &r in rows {
+            for j in 0..d_ext {
+                mu[j] += matched_ext[r][j] as f64;
+            }
+        }
+        for x in &mut mu {
+            *x /= m as f64;
+        }
+        let mut xc = DMatrix::<f64>::zeros(m, d_ext);
+        let mut y_mat = DMatrix::<f64>::zeros(m, k);
+        for (loc, &r) in rows.iter().enumerate() {
+            for j in 0..d_ext {
+                xc[(loc, j)] = (matched_ext[r][j] as f64) - mu[j];
+            }
+            for c in 0..k {
+                y_mat[(loc, c)] = matched_shell[r][c];
+            }
+        }
+        let mut sigmas = vec![0.0_f64; d_ext];
+        for j in 0..d_ext {
+            let mut ss = 0.0_f64;
+            for loc in 0..m {
+                let v = xc[(loc, j)];
+                ss += v * v;
+            }
+            sigmas[j] = (ss / (m as f64)).sqrt();
+        }
+        let mut active_sigmas: Vec<f64> = sigmas.iter().copied().filter(|&s| s > 1e-12).collect();
+        active_sigmas.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let med_sigma = if active_sigmas.is_empty() {
+            0.0
+        } else {
+            active_sigmas[active_sigmas.len() / 2]
+        };
+        let mut col_scale = vec![1.0_f64; d_ext];
+        if med_sigma > 1e-12 {
+            let outlier_thresh = 3.0 * med_sigma;
+            for j in 0..d_ext {
+                if sigmas[j] > outlier_thresh {
+                    let s = med_sigma / sigmas[j];
+                    col_scale[j] = s;
+                    for loc in 0..m {
+                        xc[(loc, j)] *= s;
+                    }
+                }
+            }
+        }
+        let (_, v_k) = top_k_right_singular(&xc, k_eff, 0x4449_5453_0001 ^ (m as u64));
+        if v_k.ncols() < k_eff {
+            return None;
+        }
+        let mut xp = &xc * &v_k;
+        for i in 0..m {
+            let mut ns = 0.0_f64;
+            for c in 0..k_eff {
+                ns += xp[(i, c)] * xp[(i, c)];
+            }
+            let nm = ns.sqrt();
+            if nm > 1e-9 {
+                for c in 0..k_eff {
+                    xp[(i, c)] /= nm;
+                }
+            }
+        }
+        let cross = y_mat.transpose() * xp;
+        let svd = cross.svd(true, true);
+        let (u, v_t) = (svd.u?, svd.v_t?);
+        let r_ext = u * v_t;
+        let mut q_ext = r_ext * v_k.transpose();
+        for j in 0..d_ext {
+            let s = col_scale[j];
+            if (s - 1.0).abs() > 1e-12 {
+                for r in 0..k {
+                    q_ext[(r, j)] *= s;
+                }
+            }
+        }
+        Some((mu, q_ext))
+    };
+
+    let all_rows: Vec<usize> = (0..n).collect();
+    let (_, full_q) = fit_subset(&all_rows)
+        .ok_or_else(|| format!("DiT block {block_index}: failed to fit Procrustes map"))?;
+
+    let project_unit = |mu: &[f64], q: &DMatrix<f64>, r: usize| -> Vec<f64> {
+        let mut xc = DMatrix::<f64>::zeros(d_ext, 1);
+        for j in 0..d_ext {
+            xc[(j, 0)] = (matched_ext[r][j] as f64) - mu[j];
+        }
+        let z = q * xc;
+        let mut lin = vec![0.0_f64; k];
+        let mut ns = 0.0_f64;
+        for c in 0..k {
+            lin[c] = z[(c, 0)];
+            ns += lin[c] * lin[c];
+        }
+        let nm = ns.sqrt();
+        if nm > 1e-9 {
+            lin.iter().map(|&v| v / nm).collect()
+        } else {
+            vec![0.0_f64; k]
+        }
+    };
+
+    let folds = 5_usize.min(n).max(2);
+    let mut oof_proj: Vec<Vec<f64>> = vec![vec![0.0_f64; k]; n];
+    let mut holdout_sum = 0.0_f64;
+    let mut holdout_cnt = 0_usize;
+    for fold in 0..folds {
+        let train_rows: Vec<usize> = (0..n).filter(|i| i % folds != fold).collect();
+        let test_rows: Vec<usize> = (0..n).filter(|i| i % folds == fold).collect();
+        if let Some((mu_f, q_f)) = fit_subset(&train_rows) {
+            for &r in &test_rows {
+                let z = project_unit(&mu_f, &q_f, r);
+                let cos: f64 = z.iter().zip(&matched_shell[r]).map(|(&a, &b)| a * b).sum();
+                holdout_sum += cos;
+                holdout_cnt += 1;
+                oof_proj[r] = z;
+            }
+        }
+    }
+    let holdout_cosine = if holdout_cnt > 0 {
+        holdout_sum / (holdout_cnt as f64)
+    } else {
+        0.0
+    };
+
+    let draws = null_draws.max(250);
+    let mut rng = StdRng::seed_from_u64(0x4449_5453_4E55_4C4C ^ (n as u64) ^ (block_index as u64));
+    let mut perm: Vec<usize> = (0..n).collect();
+    let mut ge_cnt = 0_usize;
+    for _ in 0..draws {
+        perm.shuffle(&mut rng);
+        let mut s = 0.0_f64;
+        for r in 0..n {
+            let target = &matched_shell[perm[r]];
+            for c in 0..k {
+                s += oof_proj[r][c] * target[c];
+            }
+        }
+        if (s / (n as f64)) >= holdout_cosine {
+            ge_cnt += 1;
+        }
+    }
+    let rotation_null_p = ((ge_cnt + 1) as f64) / ((draws + 1) as f64);
+    let passed_gate = holdout_cosine > 0.02 && rotation_null_p < 0.01;
+
+    let mut q_ext_flat = Vec::with_capacity(k * d_ext);
+    for r in 0..k {
+        for j in 0..d_ext {
+            q_ext_flat.push(full_q[(r, j)] as f32);
+        }
+    }
+
+    Ok((
+        DecodedBridgeTap {
+            summary: BridgeTapSummary {
+                tap_index: block_index,
+                layer_index: step_index,
                 native_dim: d_ext,
                 effective_rank: k_eff,
                 holdout_cosine,
@@ -1269,5 +1682,107 @@ mod tests {
             "expected <1% steering energy in sink dimensions, got {}",
             sink_energy / total_energy
         );
+    }
+
+    #[test]
+    fn shell_bridge_fits_svis_and_attaches_dit_payload() {
+        let (ws, vectors, ext_anchors, dir) = make_synthetic_setup();
+        let core_bridge = Krea2CompassBridge::fit_from_workspace_and_taps(
+            "demo/store",
+            "punctum",
+            "http://127.0.0.1:7407/forge-neo/sdapi/v1/punctum-encode",
+            &ws,
+            &vectors,
+            &[(8, 26, ext_anchors.clone())],
+            250,
+        )
+        .expect("fit core bridge");
+
+        // Build synthetic DiT block descriptors correlated with spoke-b's S_vis residual (`w_shell`).
+        let sp_b = ws
+            .spokes
+            .iter()
+            .find(|s| s.shell_dim > 0)
+            .expect("CoreAndShell spoke");
+        let k_s = sp_b.shell_dim;
+        let d_dit = 32_usize;
+        let mut rng = StdRng::seed_from_u64(0xD170_B13C);
+        let mut embed_mat = DMatrix::<f64>::zeros(d_dit, k_s);
+        for r in 0..d_dit {
+            for c in 0..k_s {
+                embed_mat[(r, c)] = rng.gen_range(-1.0..1.0);
+            }
+        }
+        let b_map = vectors.get(&sp_b.index).expect("spoke-b vectors");
+        let mut dit_anchors: Vec<(String, Vec<f32>)> = Vec::new();
+        for (iri, v_b) in b_map {
+            let mut zs = DMatrix::<f64>::zeros(k_s, 1);
+            for r in 0..k_s {
+                let row = &sp_b.w_shell[r * sp_b.native_dim..(r + 1) * sp_b.native_dim];
+                let mut acc = 0.0_f64;
+                for j in 0..sp_b.native_dim {
+                    acc += (row[j] as f64) * ((v_b[j] - sp_b.mean[j]) as f64);
+                }
+                zs[(r, 0)] = acc;
+            }
+            let y = &embed_mat * zs;
+            let vec_f32: Vec<f32> = (0..d_dit)
+                .map(|j| (y[(j, 0)] + rng.gen_range(-0.02..0.02)) as f32)
+                .collect();
+            dit_anchors.push((iri.clone(), vec_f32));
+        }
+        dit_anchors.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let dit_bridge = Krea2CompassBridge::fit_shell_from_workspace_and_taps(
+            "demo/store",
+            "punctum",
+            "SingleStreamDiT.blocks",
+            &ws,
+            &vectors,
+            &[(19, 3, dit_anchors)],
+            250,
+        )
+        .expect("fit S_vis DiT shell bridge");
+        assert!(dit_bridge.taps[0].summary.passed_gate);
+        assert!(dit_bridge.taps[0].summary.holdout_cosine > 0.70);
+
+        let transferred_core = core_bridge
+            .transfer_core_direction(&ws, &dir)
+            .expect("transfer core");
+        let mut payload = core_bridge
+            .build_steer_payload(
+                "demo/store",
+                vec![SteerAxisContribution {
+                    axis: "punctum".into(),
+                    weight: 0.20,
+                    trials: 120,
+                }],
+                "punctum:0.20",
+                &transferred_core,
+                0.20,
+                None,
+                None,
+                None,
+            )
+            .expect("build stage 1 payload");
+
+        let mut native_resid = vec![0.0_f32; sp_b.native_dim];
+        for j in 0..sp_b.native_dim {
+            native_resid[j] = sp_b.w_shell[j];
+        }
+        let d_shell = dit_bridge
+            .project_native_spoke_direction(&sp_b.index, &native_resid)
+            .expect("project shell dir");
+        dit_bridge
+            .attach_dit_shell(&mut payload, &d_shell, 0.08, None, None)
+            .expect("attach stage 2 DiT shell");
+
+        assert_eq!(payload.dit_blocks, Some(vec![19]));
+        let parsed: serde_json::Value =
+            serde_json::from_str(&payload.vector_map_json).expect("valid json");
+        assert!(parsed.get("8").is_some(), "Stage 1 text tap preserved");
+        assert!(parsed.get("dit_19").is_some(), "Stage 2 DiT block attached");
+        assert_eq!(parsed["_dit_eta"], serde_json::json!(0.08));
+        assert!(parsed["_meta"]["ditBridgeDigest"].is_string());
     }
 }

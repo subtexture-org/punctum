@@ -320,6 +320,28 @@ async fn run() -> anyhow::Result<()> {
         }
     };
 
+    let dit_bridge_path = punctum::dit_bridge_file();
+    let loaded_dit_bridge =
+        match punctum::compass::Krea2CompassBridge::load_from_path(&dit_bridge_path) {
+            Ok(Some(b)) => {
+                eprintln!(
+                    "punctumd: loaded Krea2 DiT S_vis shell bridge {} ({} blocks, source {})",
+                    b.bridge_digest,
+                    b.taps.len(),
+                    b.source_store
+                );
+                Some(Arc::new(b))
+            }
+            Ok(None) => None,
+            Err(e) => {
+                eprintln!(
+                    "punctumd: ignoring unreadable DiT shell bridge at {}: {e}",
+                    dit_bridge_path.display()
+                );
+                None
+            }
+        };
+
     let text_bridge_path = punctum::text_bridge_file();
     let loaded_text_bridge = match punctum::compass::Krea2CompassBridge::load_from_path(&text_bridge_path) {
         Ok(Some(b)) => {
@@ -355,6 +377,8 @@ async fn run() -> anyhow::Result<()> {
         telemetry: punctum::http::Telemetry2h::new(),
         krea2_bridge: RwLock::new(loaded_bridge),
         krea2_bridge_path,
+        dit_bridge: RwLock::new(loaded_dit_bridge),
+        dit_bridge_path,
         text_bridge: RwLock::new(loaded_text_bridge),
         text_bridge_path,
     });
