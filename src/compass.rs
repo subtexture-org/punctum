@@ -20,7 +20,7 @@ use std::path::Path;
 
 pub const COMPASS_BRIDGE_VERSION: &str = "platos-compass-v1";
 pub const DEFAULT_STEER_ETA: f32 = 0.20;
-pub const MAX_STEER_ETA: f32 = 0.50;
+pub const MAX_STEER_ETA: f32 = 1.00;
 
 /// Public summary of a single calibrated Krea2 tap inside the universal bridge.
 #[derive(Clone, Debug, Serialize, Deserialize, utoipa::ToSchema)]
@@ -770,7 +770,7 @@ impl Krea2CompassBridge {
         blocks_filter: Option<&[usize]>,
         dit_steps: Option<&[usize]>,
     ) -> Result<(), String> {
-        let eta_clamped = dit_eta.clamp(-0.25, 0.25);
+        let eta_clamped = dit_eta.clamp(-MAX_STEER_ETA, MAX_STEER_ETA);
         if eta_clamped.abs() < 1e-6 {
             return Ok(());
         }

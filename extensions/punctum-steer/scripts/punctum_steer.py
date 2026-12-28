@@ -41,12 +41,13 @@ from pydantic import BaseModel, Field
 
 from modules import prompt_parser, script_callbacks, scripts, shared
 
-EXTENSION_VERSION = "0.4.2"
+EXTENSION_VERSION = "0.4.3"
 KREA2_TAP_LAYERS = [2, 5, 8, 11, 14, 17, 20, 23, 26, 29, 32, 35]
 DEFAULT_TAPS = [7, 8, 9, 10]  # layers [23, 26, 29, 32] (64%-89% depth)
 DEFAULT_DIT_STEER_STEPS = [2, 3, 4, 5]  # mid-denoising visual craft window (skip step 1 & steps 6..8)
 DEFAULT_INLINE_ETA = 0.20
 DEFAULT_INLINE_DIT_ETA = 0.08
+MAX_STEER_ETA = 1.00
 STEER_TOKEN_CHUNK = 2048  # caps transient fp32 VRAM in DiT steering to <64 MB so Forge never drops into CPU offload
 MAX_DIT_CAPTURES = 64
 
@@ -410,13 +411,13 @@ def _resolve_from_preset(
     # Sign of single-axis negative weight (e.g. `<punctum:preset:-0.20>`) is already baked into
     # `float(w) * vec`, so `final_eta` stays positive when `explicit_eta` is negative!
     final_eta = abs(explicit_eta) if explicit_eta is not None else natural_eta
-    final_eta = max(-0.25, min(0.25, final_eta))
+    final_eta = max(-MAX_STEER_ETA, min(MAX_STEER_ETA, final_eta))
 
     if explicit_dit_eta is not None:
-        final_dit_eta = max(-0.25, min(0.25, float(explicit_dit_eta)))
+        final_dit_eta = max(-MAX_STEER_ETA, min(MAX_STEER_ETA, float(explicit_dit_eta)))
     elif blended_dit and abs(final_eta) >= 1e-6:
-        scale = min(1.5, abs(final_eta) / DEFAULT_INLINE_ETA)
-        final_dit_eta = round(DEFAULT_INLINE_DIT_ETA * scale, 4)
+        scale = abs(final_eta) / DEFAULT_INLINE_ETA
+        final_dit_eta = round(min(MAX_STEER_ETA, DEFAULT_INLINE_DIT_ETA * scale), 4)
     else:
         final_dit_eta = 0.0
 
@@ -535,8 +536,8 @@ class PunctumSteerScript(scripts.Script):
             enabled = gr.Checkbox(label="Enable Punctum Steer", value=False)
             eta = gr.Slider(
                 label="Steering Strength (eta)",
-                minimum=-0.25,
-                maximum=0.25,
+                minimum=-MAX_STEER_ETA,
+                maximum=MAX_STEER_ETA,
                 step=0.01,
                 value=0.0,
             )
@@ -673,7 +674,7 @@ class PunctumSteerScript(scripts.Script):
         w_grid = (lat_w + 1) // 2
         imglen = h_grid * w_grid
 
-        total_clamped = max(-0.25, min(0.25, float(dit_eta)))
+        total_clamped = max(-MAX_STEER_ETA, min(MAX_STEER_ETA, float(dit_eta)))
         eta_per_block = total_clamped / float(len(valid_blocks))
         calls_by_block: dict[int, int] = {b: 0 for b in valid_blocks}
         read_step = _make_step_reader(p)
@@ -813,7 +814,7 @@ class PunctumSteerScript(scripts.Script):
         )
         if active_dit_blocks:
             p.extra_generation_params["Punctum DiT Steer Eta"] = round(
-                max(-0.25, min(0.25, float(dit_eta))), 4
+                max(-MAX_STEER_ETA, min(MAX_STEER_ETA, float(dit_eta))), 4
             )
             p.extra_generation_params["Punctum DiT Steer Blocks"] = ",".join(
                 str(b) for b in active_dit_blocks
@@ -824,7 +825,7 @@ class PunctumSteerScript(scripts.Script):
 
         # Stage 1: M_core semantic steering on Qwen3 conditioning taps.
         stage1_applied = False
-        eta_clamped = max(-0.25, min(0.25, float(eta)))
+        eta_clamped = max(-MAX_STEER_ETA, min(MAX_STEER_ETA, float(eta)))
         if abs(float(eta)) >= 1e-6 and steer_map:
             cond_obj = kwargs.get("c")
             if cond_obj is not None:
