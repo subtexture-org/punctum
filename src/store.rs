@@ -2852,7 +2852,7 @@ impl PunctumStore {
             .map_err(|e| anyhow::anyhow!("{e}"))?;
 
         if let Some(db) = dit_bridge {
-            let effective_dit_eta = dit_eta_override.unwrap_or(0.08);
+            let effective_dit_eta = dit_eta_override.unwrap_or(0.0);
             if effective_dit_eta.abs() >= 1e-6 && !weighted_shell_dirs.is_empty() {
                 if let Ok((blended_shell_unit, _)) =
                     crate::compass::blend_core_directions(&weighted_shell_dirs)

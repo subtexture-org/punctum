@@ -41,12 +41,12 @@ from pydantic import BaseModel, Field
 
 from modules import prompt_parser, script_callbacks, scripts, shared
 
-EXTENSION_VERSION = "0.4.3"
+EXTENSION_VERSION = "0.4.4"
 KREA2_TAP_LAYERS = [2, 5, 8, 11, 14, 17, 20, 23, 26, 29, 32, 35]
 DEFAULT_TAPS = [7, 8, 9, 10]  # layers [23, 26, 29, 32] (64%-89% depth)
 DEFAULT_DIT_STEER_STEPS = [2, 3, 4, 5]  # mid-denoising visual craft window (skip step 1 & steps 6..8)
 DEFAULT_INLINE_ETA = 0.20
-DEFAULT_INLINE_DIT_ETA = 0.08
+DEFAULT_INLINE_DIT_ETA = 0.00
 MAX_STEER_ETA = 1.00
 STEER_TOKEN_CHUNK = 2048  # caps transient fp32 VRAM in DiT steering to <64 MB so Forge never drops into CPU offload
 MAX_DIT_CAPTURES = 64
@@ -57,6 +57,10 @@ _PRESET_CACHE: dict[str, tuple[int, dict[str, Any]]] = {}
 
 _DIT_LOCK = threading.Lock()
 _DIT_CAPTURES: OrderedDict[str, dict[str, Any]] = OrderedDict()
+
+_STATE_LOCK = threading.Lock()
+_GLOBAL_SCHEDULE_BACKUPS: list[tuple[list[Any], list[Any]]] = []
+_GLOBAL_DIT_HANDLES: list[Any] = []
 
 
 def _store_dit_capture(capture_id: str, record: dict[str, Any]) -> None:
@@ -382,44 +386,64 @@ def _resolve_from_preset(
 ) -> tuple[float, str, str]:
     """Blend per-axis Stage 1 (`taps`) and Stage 2 (`dit`) vectors from a local preset file."""
     axes_dict = preset.get("axes") or {}
+    for ax_name, _w in axes_weights:
+        if ax_name not in axes_dict:
+            raise ValueError(
+                f"Preset '{target}' has no axis '{ax_name}' (available: {', '.join(sorted(axes_dict.keys()))})"
+            )
+
     blended_taps: dict[str, np.ndarray] = {}
     blended_dit: dict[str, np.ndarray] = {}
     active_specs: list[str] = []
     sq_weight_sum = 0.0
 
     for ax_name, w in axes_weights:
+        active_specs.append(f"{ax_name}:{w:.2f}")
         if abs(w) < 1e-7:
             continue
-        ax_entry = axes_dict.get(ax_name)
-        if ax_entry is None:
-            raise ValueError(
-                f"Preset '{target}' has no axis '{ax_name}' (available: {', '.join(sorted(axes_dict.keys()))})"
-            )
-        active_specs.append(f"{ax_name}:{w:.2f}")
+        ax_entry = axes_dict[ax_name]
         sq_weight_sum += w * w
         for t_key, b64 in (ax_entry.get("taps") or {}).items():
             vec = _decode_f16le_b64(b64).numpy()
             blended_taps[t_key] = blended_taps.get(t_key, np.zeros_like(vec)) + float(w) * vec
+
+    # Orient blended_dit cleanly: when explicit_dit_eta is supplied on a single axis (including
+    # when Stage 1 weight is 0 or negative, e.g. `<punctum:preset:0:0.15>` or `<punctum:preset:-0.20:-0.10>`),
+    # use the positive axis shell direction so `explicit_dit_eta`'s sign directly controls Stage 2 direction.
+    if explicit_dit_eta is not None and len(axes_weights) == 1:
+        ax_entry = axes_dict[axes_weights[0][0]]
         for d_key, b64 in (ax_entry.get("dit") or {}).items():
             vec = _decode_f16le_b64(b64).numpy()
-            blended_dit[d_key] = blended_dit.get(d_key, np.zeros_like(vec)) + float(w) * vec
-
-    if not blended_taps:
-        raise ValueError(f"Preset '{target}' produced no active tap vectors")
+            blended_dit[d_key] = vec.copy()
+    else:
+        for ax_name, w in axes_weights:
+            eff_w = 1.0 if (abs(w) < 1e-7 and explicit_dit_eta is not None) else float(w)
+            if abs(eff_w) < 1e-7:
+                continue
+            ax_entry = axes_dict[ax_name]
+            for d_key, b64 in (ax_entry.get("dit") or {}).items():
+                vec = _decode_f16le_b64(b64).numpy()
+                blended_dit[d_key] = blended_dit.get(d_key, np.zeros_like(vec)) + eff_w * vec
 
     natural_eta = float(sq_weight_sum ** 0.5)
     # Sign of single-axis negative weight (e.g. `<punctum:preset:-0.20>`) is already baked into
-    # `float(w) * vec`, so `final_eta` stays positive when `explicit_eta` is negative!
+    # `float(w) * vec`, so `final_eta` stays positive when `explicit_eta` is negative.
     final_eta = abs(explicit_eta) if explicit_eta is not None else natural_eta
     final_eta = max(-MAX_STEER_ETA, min(MAX_STEER_ETA, final_eta))
+    if not blended_taps:
+        final_eta = 0.0
 
     if explicit_dit_eta is not None:
         final_dit_eta = max(-MAX_STEER_ETA, min(MAX_STEER_ETA, float(explicit_dit_eta)))
-    elif blended_dit and abs(final_eta) >= 1e-6:
+    elif blended_dit and abs(final_eta) >= 1e-6 and abs(DEFAULT_INLINE_DIT_ETA) >= 1e-6:
         scale = abs(final_eta) / DEFAULT_INLINE_ETA
         final_dit_eta = round(min(MAX_STEER_ETA, DEFAULT_INLINE_DIT_ETA * scale), 4)
     else:
         final_dit_eta = 0.0
+
+    # Clean zero-steer tag (e.g. `<punctum:preset:0>` or `<punctum:preset:0:0>`): strip tag without error.
+    if abs(final_eta) < 1e-6 and abs(final_dit_eta) < 1e-6:
+        return 0.0, "", "8"
 
     vmap: dict[str, Any] = {}
     tap_ids: list[int] = []
@@ -429,16 +453,17 @@ def _resolve_from_preset(
     h.update(judge_label.encode("utf-8"))
     h.update(axes_label.encode("utf-8"))
 
-    for t_key in sorted(blended_taps.keys(), key=lambda s: int(s)):
-        arr = blended_taps[t_key]
-        nm = float(np.linalg.norm(arr))
-        if nm <= 1e-8:
-            continue
-        b64 = _encode_f16le_b64(arr / nm)
-        vmap[t_key] = b64
-        tap_ids.append(int(t_key))
-        h.update(t_key.encode("utf-8"))
-        h.update(b64.encode("ascii"))
+    if abs(final_eta) >= 1e-6:
+        for t_key in sorted(blended_taps.keys(), key=lambda s: int(s)):
+            arr = blended_taps[t_key]
+            nm = float(np.linalg.norm(arr))
+            if nm <= 1e-8:
+                continue
+            b64 = _encode_f16le_b64(arr / nm)
+            vmap[t_key] = b64
+            tap_ids.append(int(t_key))
+            h.update(t_key.encode("utf-8"))
+            h.update(b64.encode("ascii"))
 
     if abs(final_dit_eta) >= 1e-6 and blended_dit:
         for d_key in sorted(blended_dit.keys()):
@@ -465,7 +490,7 @@ def _resolve_from_preset(
     if preset.get("ditBridgeDigest") and abs(final_dit_eta) >= 1e-6:
         meta_obj["ditBridgeDigest"] = preset["ditBridgeDigest"]
     vmap["_meta"] = meta_obj
-    taps_csv = ",".join(str(t) for t in tap_ids)
+    taps_csv = ",".join(str(t) for t in tap_ids) if tap_ids else "8"
     return final_eta, json.dumps(vmap), taps_csv
 
 
@@ -500,25 +525,98 @@ def _strip_punctum_tags(text: str) -> tuple[str, list[str]]:
     return cleaned, found
 
 
-class PunctumSteerScript(scripts.Script):
-    def __init__(self):
-        super().__init__()
-        self._schedule_backups: list[tuple[list[Any], list[Any]]] = []
-        self._dit_handles: list[Any] = []
-        self._active_capture: dict[str, Any] | None = None
+def _scrub_cond_container(cond_obj: Any) -> None:
+    """Replace any steered tensor inside a cached conditioning container with its `_punctum_unsteered` source."""
+    if cond_obj is None:
+        return
 
-    def _restore_schedules(self) -> None:
-        for sched_list, original in self._schedule_backups:
+    def scrub_schedules(schedules: list[Any]) -> None:
+        for idx, sc in enumerate(schedules):
+            cond = getattr(sc, "cond", None)
+            if isinstance(cond, torch.Tensor):
+                orig = getattr(cond, "_punctum_unsteered", None)
+                if isinstance(orig, torch.Tensor):
+                    schedules[idx] = sc._replace(cond=orig)
+            elif isinstance(cond, dict) and "crossattn" in cond:
+                ca = cond["crossattn"]
+                orig = getattr(ca, "_punctum_unsteered", None)
+                if isinstance(orig, torch.Tensor):
+                    new_dict = dict(cond)
+                    new_dict["crossattn"] = orig
+                    schedules[idx] = sc._replace(cond=new_dict)
+
+    if hasattr(cond_obj, "batch"):
+        for comps in cond_obj.batch:
+            for comp in comps:
+                if hasattr(comp, "schedules") and isinstance(comp.schedules, list):
+                    scrub_schedules(comp.schedules)
+    elif isinstance(cond_obj, list):
+        for sched_list in cond_obj:
+            if isinstance(sched_list, list):
+                scrub_schedules(sched_list)
+
+
+def _scrub_forge_cond_caches(p: Any) -> None:
+    """Ensure class-level `cached_c` / `cached_hr_c` on `p` never retain a steered conditioning tensor."""
+    if p is None:
+        return
+    cls = p.__class__
+    for attr in ("cached_c", "cached_hr_c", "cached_uc", "cached_hr_uc"):
+        cache_arr = getattr(cls, attr, None)
+        if isinstance(cache_arr, list):
+            for entry in cache_arr:
+                if isinstance(entry, list) and len(entry) >= 2:
+                    _scrub_cond_container(entry[1])
+                elif entry is not None:
+                    _scrub_cond_container(entry)
+
+
+def _restore_global_schedules(p: Any = None) -> None:
+    with _STATE_LOCK:
+        for sched_list, original in reversed(_GLOBAL_SCHEDULE_BACKUPS):
             sched_list[:] = original
-        self._schedule_backups.clear()
+        _GLOBAL_SCHEDULE_BACKUPS.clear()
+    _scrub_forge_cond_caches(p)
 
-    def _cleanup_dit_hooks(self, commit: bool = True) -> None:
-        for handle in self._dit_handles:
+
+def _cleanup_global_dit_hooks(sd_model: Any = None) -> None:
+    with _STATE_LOCK:
+        for handle in _GLOBAL_DIT_HANDLES:
             try:
                 handle.remove()
             except Exception:
                 pass
-        self._dit_handles.clear()
+        _GLOBAL_DIT_HANDLES.clear()
+    # Defensive sweep across SingleStreamDiT blocks so hot-reloaded scripts or interrupted runs
+    # can never leave an orphan `_punctum_hook` attached to the model.
+    model_ref = sd_model if sd_model is not None else getattr(shared, "sd_model", None)
+    forge_objects = getattr(model_ref, "forge_objects", None)
+    unet_obj = getattr(forge_objects, "unet", None)
+    model_obj = getattr(unet_obj, "model", None)
+    dit = getattr(model_obj, "diffusion_model", None)
+    blocks = getattr(dit, "blocks", None)
+    if blocks is not None:
+        for blk in blocks:
+            fhooks = getattr(blk, "_forward_hooks", None)
+            if isinstance(fhooks, dict) and fhooks:
+                stale_ids = [
+                    hid for hid, fn in list(fhooks.items()) if getattr(fn, "_punctum_hook", False)
+                ]
+                for hid in stale_ids:
+                    fhooks.pop(hid, None)
+
+
+class PunctumSteerScript(scripts.Script):
+    def __init__(self):
+        super().__init__()
+        self._active_capture: dict[str, Any] | None = None
+
+    def _restore_schedules(self, p: Any = None) -> None:
+        _restore_global_schedules(p)
+
+    def _cleanup_dit_hooks(self, p: Any = None, commit: bool = True) -> None:
+        sd_model = getattr(p, "sd_model", None) if p is not None else None
+        _cleanup_global_dit_hooks(sd_model)
         if commit and self._active_capture is not None:
             cid = self._active_capture.get("captureId")
             if cid:
@@ -634,10 +732,12 @@ class PunctumSteerScript(scripts.Script):
                     include_quad=include_quad,
                 )
 
+            setattr(hook, "_punctum_hook", True)
             return hook
 
-        for b_idx in valid_blocks:
-            self._dit_handles.append(blocks[b_idx].register_forward_hook(make_hook(b_idx)))
+        with _STATE_LOCK:
+            for b_idx in valid_blocks:
+                _GLOBAL_DIT_HANDLES.append(blocks[b_idx].register_forward_hook(make_hook(b_idx)))
 
     def _attach_dit_steer(
         self,
@@ -717,12 +817,14 @@ class PunctumSteerScript(scripts.Script):
                     return out_list
                 return cloned
 
+            setattr(hook, "_punctum_hook", True)
             return hook
 
-        for b_idx in valid_blocks:
-            self._dit_handles.append(
-                blocks[b_idx].register_forward_hook(make_steer_hook(b_idx, dit_map[b_idx]))
-            )
+        with _STATE_LOCK:
+            for b_idx in valid_blocks:
+                _GLOBAL_DIT_HANDLES.append(
+                    blocks[b_idx].register_forward_hook(make_steer_hook(b_idx, dit_map[b_idx]))
+                )
         return valid_blocks
 
     def process(
@@ -734,7 +836,9 @@ class PunctumSteerScript(scripts.Script):
         tap_indices="8",
         dit_capture_json="",
     ):
-        """Strip `<punctum:...>` tags from prompts BEFORE text tokenization and resolve vectors."""
+        """Restore any interrupted prior job BEFORE `p.setup_conds()` reads `cached_c`, then strip `<punctum:...>` tags."""
+        self._restore_schedules(p)
+        self._cleanup_dit_hooks(p, commit=False)
         setattr(p, "_punctum_inline_override", None)
         all_found: list[str] = []
 
@@ -788,10 +892,10 @@ class PunctumSteerScript(scripts.Script):
         dit_capture_json="",
         **kwargs,
     ):
-        # Always restore prior schedules and hooks first in case an earlier job aborted mid-sample,
-        # so Forge-Neo's cached_c and DiT blocks never retain stale state across jobs.
-        self._restore_schedules()
-        self._cleanup_dit_hooks(commit=False)
+        # Always restore prior schedules and hooks first in case an earlier pass or job aborted mid-sample,
+        # so Forge-Neo's cached_c and DiT blocks never retain stale state across passes or jobs.
+        self._restore_schedules(p)
+        self._cleanup_dit_hooks(p, commit=False)
 
         if dit_capture_json:
             self._attach_dit_capture(p, kwargs.get("x"), dit_capture_json)
@@ -837,7 +941,12 @@ class PunctumSteerScript(scripts.Script):
                         or t.shape[1] != len(KREA2_TAP_LAYERS)
                     ):
                         return t
-                    cloned = t.clone()
+                    # Always steer from the pristine unsteered Qwen3 tensor so steering can
+                    # mathematically NEVER stack 1x -> 2x -> 3x across cached_c hits or batch aliases.
+                    base_t = getattr(t, "_punctum_unsteered", None)
+                    if not isinstance(base_t, torch.Tensor):
+                        base_t = t
+                    cloned = base_t.clone()
                     d_hidden = cloned.shape[2]
                     for tap_idx, v in steer_map.items():
                         if v.numel() != d_hidden:
@@ -847,10 +956,18 @@ class PunctumSteerScript(scripts.Script):
                         cloned[:, tap_idx, :] = _spherical_steer_tokens(
                             cloned[:, tap_idx, :], v, eta_clamped
                         )
+                    setattr(cloned, "_punctum_unsteered", base_t)
                     return cloned
 
+                seen_schedule_ids: set[int] = set()
+
                 def rewrite_schedules(schedules: list[Any]) -> None:
-                    self._schedule_backups.append((schedules, list(schedules)))
+                    sched_id = id(schedules)
+                    if sched_id in seen_schedule_ids:
+                        return
+                    seen_schedule_ids.add(sched_id)
+                    with _STATE_LOCK:
+                        _GLOBAL_SCHEDULE_BACKUPS.append((schedules, list(schedules)))
                     for idx, sc in enumerate(schedules):
                         cond = sc.cond
                         if isinstance(cond, torch.Tensor):
@@ -885,16 +1002,16 @@ class PunctumSteerScript(scripts.Script):
                 p.extra_generation_params["Punctum Steer Digest"] = str(steer_meta["digest"])
 
     def post_sample(self, p, ps, *args, **kwargs):
-        self._restore_schedules()
-        self._cleanup_dit_hooks(commit=True)
+        self._restore_schedules(p)
+        self._cleanup_dit_hooks(p, commit=True)
 
     def postprocess_batch(self, p, *args, **kwargs):
-        self._restore_schedules()
-        self._cleanup_dit_hooks(commit=True)
+        self._restore_schedules(p)
+        self._cleanup_dit_hooks(p, commit=True)
 
     def postprocess(self, p, processed, *args, **kwargs):
-        self._restore_schedules()
-        self._cleanup_dit_hooks(commit=True)
+        self._restore_schedules(p)
+        self._cleanup_dit_hooks(p, commit=True)
         setattr(p, "_punctum_inline_override", None)
 
 
