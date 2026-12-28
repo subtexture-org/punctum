@@ -116,6 +116,9 @@ pub struct App {
     /// Cached universal `M_core <-> Krea2` compass bridge loaded from disk or calibrated live.
     pub krea2_bridge: std::sync::RwLock<Option<Arc<crate::compass::Krea2CompassBridge>>>,
     pub krea2_bridge_path: std::path::PathBuf,
+    /// Cached universal Stage 2 `S_vis <-> SingleStreamDiT` visual-craft shell bridge.
+    pub dit_bridge: std::sync::RwLock<Option<Arc<crate::compass::Krea2CompassBridge>>>,
+    pub dit_bridge_path: std::path::PathBuf,
     /// Cached universal `M_core <-> Causal Text LLM` compass bridge loaded from disk or calibrated live.
     pub text_bridge: std::sync::RwLock<Option<Arc<crate::compass::Krea2CompassBridge>>>,
     pub text_bridge_path: std::path::PathBuf,
@@ -361,7 +364,7 @@ fn validate_axis(ps: &PunctumStore, raw: Option<&str>) -> Result<String, Respons
         title = "punctumd",
         description = "Punctum — standalone non-verbal preference engine for Subtexture. Rapid 1-up/2-up/4-up choice trials, feature-space gray-zone discovery, cross-squaddie dual-baseline scoring (`globalScore` + `storePercentile`), and non-blocking forward prompt advice."
     ),
-    paths(health, whoami, list_stores, create_store, remove_store, get_krea2_bridge, get_text_bridge, post_krea2_steer_from_set, get_axes, get_status, get_consensus, get_ablation, get_master_key, get_anchors, post_krea2_calibrate, post_krea2_calibrate_live, post_krea2_bridge_calibrate, get_krea2_steer, post_text_bridge_calibrate, get_text_steer, post_rescore, get_queue, post_trial, post_reject, get_wins, get_attribution, post_attribution, post_score_text, advise, sparql_get, sparql_post),
+    paths(health, whoami, list_stores, create_store, remove_store, get_krea2_bridge, get_krea2_dit_bridge, get_text_bridge, post_krea2_steer_from_set, get_axes, get_status, get_consensus, get_ablation, get_master_key, get_anchors, post_krea2_calibrate, post_krea2_calibrate_live, post_krea2_bridge_calibrate, post_krea2_dit_bridge_calibrate, get_krea2_steer, post_text_bridge_calibrate, get_text_steer, post_rescore, get_queue, post_trial, post_reject, get_wins, get_attribution, post_attribution, post_score_text, advise, sparql_get, sparql_post),
     components(schemas(
         ErrorBody,
         CreateStoreRequest,
@@ -372,6 +375,8 @@ fn validate_axis(ps: &PunctumStore, raw: Option<&str>) -> Result<String, Respons
         crate::compass::SteerAxisContribution,
         crate::compass::Krea2SteerPayload,
         Krea2SteerFromSetRequest,
+        DitBlockAnchorsInput,
+        Krea2DitBridgeCalibrateRequest,
         AxesResponse,
         crate::store::AxisSummary,
         StatusResponse,
@@ -450,6 +455,10 @@ pub fn router(app: Shared) -> Router {
             "/punctum/{org}/{store}/krea2/bridge/calibrate",
             post(post_krea2_bridge_calibrate),
         )
+        .route(
+            "/punctum/{org}/{store}/krea2/dit-bridge/calibrate",
+            post(post_krea2_dit_bridge_calibrate),
+        )
         .route("/punctum/{org}/{store}/krea2/steer", get(get_krea2_steer))
         .route(
             "/punctum/{org}/{store}/text/bridge/calibrate",
@@ -482,6 +491,7 @@ pub fn router(app: Shared) -> Router {
         .route("/punctum/stores", get(list_stores).post(create_store))
         .route("/punctum/stores/{org}/{store}", delete(remove_store))
         .route("/punctum/krea2/bridge", get(get_krea2_bridge))
+        .route("/punctum/krea2/dit-bridge", get(get_krea2_dit_bridge))
         .route("/punctum/krea2/steer-from-set", post(post_krea2_steer_from_set))
         .route("/punctum/text/bridge", get(get_text_bridge))
         .route(
@@ -1779,6 +1789,31 @@ struct Krea2SteerParams {
     /// Optional comma-separated tap indices (default: all passing bridge taps).
     #[serde(default)]
     taps: Option<String>,
+    /// Optional Stage 2 `S_vis` DiT visual-craft shell steering strength (default 0.08 when dit-bridge is calibrated; pass 0 to disable).
+    #[serde(default)]
+    dit_eta: Option<f32>,
+    /// Optional comma-separated DiT block indices (e.g. `13,19`; default: all passing DiT blocks).
+    #[serde(default)]
+    dit_blocks: Option<String>,
+}
+
+#[derive(Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+struct DitBlockAnchorsInput {
+    block_index: usize,
+    #[serde(default)]
+    step_index: Option<usize>,
+    anchors: Vec<ExternalAnchorInput>,
+}
+
+#[derive(Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+struct Krea2DitBridgeCalibrateRequest {
+    #[serde(default)]
+    axis: Option<String>,
+    #[serde(default)]
+    pan_store: Option<String>,
+    blocks: Vec<DitBlockAnchorsInput>,
 }
 
 #[derive(Deserialize, utoipa::ToSchema)]
@@ -1903,6 +1938,97 @@ async fn post_krea2_bridge_calibrate(
 
 #[utoipa::path(
     get,
+    path = "/punctum/krea2/dit-bridge",
+    tag = "attribution",
+    description = "Inspect the cached universal Stage 2 S_vis <-> SingleStreamDiT visual-craft shell rotation bridge.",
+    responses((status = 200, body = crate::compass::Krea2BridgeStatus))
+)]
+async fn get_krea2_dit_bridge(State(app): State<Shared>) -> Response {
+    let status = app
+        .dit_bridge
+        .read()
+        .ok()
+        .and_then(|g| g.as_ref().map(|b| b.status()))
+        .unwrap_or_else(crate::compass::Krea2CompassBridge::uncalibrated_status);
+    Json(status).into_response()
+}
+
+#[utoipa::path(
+    post,
+    path = "/punctum/{org}/{store}/krea2/dit-bridge/calibrate",
+    tag = "attribution",
+    params(
+        ("org" = String, Path, description = "workspace source org"),
+        ("store" = String, Path, description = "workspace source store"),
+    ),
+    request_body = Krea2DitBridgeCalibrateRequest,
+    description = "Calibrate and persist the universal Stage 2 S_vis <-> SingleStreamDiT visual-craft shell bridge from captured DiT mid-block descriptors.",
+    responses((status = 200, body = crate::compass::Krea2BridgeStatus), (status = 400, body = ErrorBody), (status = 404, body = ErrorBody))
+)]
+async fn post_krea2_dit_bridge_calibrate(
+    State(app): State<Shared>,
+    Path(id): Path<(String, String)>,
+    Json(req): Json<Krea2DitBridgeCalibrateRequest>,
+) -> Response {
+    let ps = match find_store(&app, &id) {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    let axis = match validate_axis(&ps, req.axis.as_deref()) {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    if req.blocks.is_empty() {
+        return error(StatusCode::BAD_REQUEST, "blocks must not be empty");
+    }
+    let pan_hint = req.pan_store.as_deref();
+    let mut blocks_data: Vec<(usize, usize, Vec<(String, Vec<f32>)>)> =
+        Vec::with_capacity(req.blocks.len());
+    for blk in &req.blocks {
+        let mut decoded = Vec::with_capacity(blk.anchors.len());
+        for a in &blk.anchors {
+            let Some(iri) = ps.resolve_image_iri(&a.image_id, pan_hint) else {
+                continue;
+            };
+            match crate::consensus::decode_f16le_b64(&a.vector_f16_base64) {
+                Ok(v) => decoded.push((iri, v)),
+                Err(e) => {
+                    return error(
+                        StatusCode::BAD_REQUEST,
+                        format!("block {} anchor {}: {e}", blk.block_index, a.image_id),
+                    )
+                }
+            }
+        }
+        blocks_data.push((blk.block_index, blk.step_index.unwrap_or(3), decoded));
+    }
+
+    let pan = Arc::clone(&app.pan);
+    let save_path = app.dit_bridge_path.clone();
+    let res = tokio::task::spawn_blocking(
+        move || -> anyhow::Result<crate::compass::Krea2CompassBridge> {
+            let bridge = ps.calibrate_krea2_dit_shell_bridge_via_pan(&pan, &axis, &blocks_data)?;
+            bridge.save_to_path(&save_path)?;
+            Ok(bridge)
+        },
+    )
+    .await;
+
+    match res {
+        Ok(Ok(bridge)) => {
+            let status = bridge.status();
+            if let Ok(mut guard) = app.dit_bridge.write() {
+                *guard = Some(Arc::new(bridge));
+            }
+            Json(status).into_response()
+        }
+        Ok(Err(e)) => error(StatusCode::BAD_REQUEST, e),
+        Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+#[utoipa::path(
+    get,
     path = "/punctum/{org}/{store}/krea2/steer",
     tag = "attribution",
     params(
@@ -1910,7 +2036,7 @@ async fn post_krea2_bridge_calibrate(
         ("store" = String, Path, description = "judge store"),
         Krea2SteerParams
     ),
-    description = "Generate a ready-to-render Krea2 Punctum Steer payload for one or more weighted axes of this judge using the cached universal bridge.",
+    description = "Generate a ready-to-render Krea2 Punctum Steer payload for one or more weighted axes of this judge using the cached universal bridge (plus Stage 2 S_vis DiT shell steering when calibrated).",
     responses((status = 200, body = crate::compass::Krea2SteerPayload), (status = 400, body = ErrorBody), (status = 404, body = ErrorBody), (status = 503, body = ErrorBody))
 )]
 async fn get_krea2_steer(
@@ -1928,6 +2054,7 @@ async fn get_krea2_steer(
             "Krea2 compass bridge is not calibrated yet; POST /punctum/{org}/{store}/krea2/bridge/calibrate first",
         );
     };
+    let dit_bridge = app.dit_bridge.read().ok().and_then(|g| g.clone());
     let axes_spec = q
         .axes
         .as_deref()
@@ -1940,10 +2067,25 @@ async fn get_krea2_steer(
             .filter_map(|p| p.trim().parse::<usize>().ok())
             .collect()
     });
+    let dit_blocks_filter: Option<Vec<usize>> = q.dit_blocks.as_deref().map(|s| {
+        s.split(',')
+            .filter_map(|p| p.trim().parse::<usize>().ok())
+            .collect()
+    });
     let eta = q.eta;
+    let dit_eta = q.dit_eta;
     let pan = Arc::clone(&app.pan);
     let res = tokio::task::spawn_blocking(move || {
-        ps.steer_krea2_with_bridge(&pan, &bridge, &axes_spec, eta, taps_filter.as_deref())
+        ps.steer_krea2_two_stage(
+            &pan,
+            &bridge,
+            dit_bridge.as_deref(),
+            &axes_spec,
+            eta,
+            taps_filter.as_deref(),
+            dit_eta,
+            dit_blocks_filter.as_deref(),
+        )
     })
     .await;
 
