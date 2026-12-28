@@ -34,7 +34,7 @@ from pydantic import BaseModel, Field
 
 from modules import prompt_parser, script_callbacks, scripts, shared
 
-EXTENSION_VERSION = "0.3.0"
+EXTENSION_VERSION = "0.3.1"
 KREA2_TAP_LAYERS = [2, 5, 8, 11, 14, 17, 20, 23, 26, 29, 32, 35]
 DEFAULT_TAPS = [7, 8, 9, 10]  # layers [23, 26, 29, 32] (64%-89% depth)
 DEFAULT_DIT_STEER_STEPS = [2, 3, 4, 5]  # mid-denoising visual craft window (skip step 1 & steps 6..8)
@@ -74,12 +74,18 @@ def _infer_latent_hw(p, x: torch.Tensor | None) -> tuple[int, int, int, int]:
     return bsz, channels, lat_h, lat_w
 
 
-def _current_denoising_step(fallback_call_index: int) -> int:
-    """Return 1-indexed denoising step using Forge's sampler state when populated."""
-    state_obj = getattr(shared, "state", None)
-    raw_step = getattr(state_obj, "sampling_step", None)
-    if isinstance(raw_step, int) and raw_step >= 0:
-        return raw_step + 1
+def _current_denoising_step(p, fallback_call_index: int) -> int:
+    """Return 1-indexed denoising step from `p.sampler.model_wrap_cfg.step` (`CFGDenoiser.step`).
+
+    `CFGDenoiser.step` is 0-indexed throughout the entire denoiser call (shared across
+    cond/uncond) and increments only at the end of the call, avoiding `shared.state.sampling_step`'s
+    1-step callback lag.
+    """
+    sampler = getattr(p, "sampler", None)
+    wrap_cfg = getattr(sampler, "model_wrap_cfg", None)
+    cfg_step = getattr(wrap_cfg, "step", None)
+    if isinstance(cfg_step, int) and cfg_step >= 0:
+        return cfg_step + 1
     return fallback_call_index
 
 
@@ -348,7 +354,7 @@ class PunctumSteerScript(scripts.Script):
             def hook(_module, _inp, output):
                 call_num = record["totalCallsByBlock"][b_key] + 1
                 record["totalCallsByBlock"][b_key] = call_num
-                step_num = _current_denoising_step(call_num)
+                step_num = _current_denoising_step(p, call_num)
                 if step_num not in target_steps:
                     return
                 if str(step_num) in record["blocks"][b_key]:
@@ -419,7 +425,7 @@ class PunctumSteerScript(scripts.Script):
             def hook(_module, _inp, output):
                 call_num = calls_by_block[block_idx] + 1
                 calls_by_block[block_idx] = call_num
-                step_num = _current_denoising_step(call_num)
+                step_num = _current_denoising_step(p, call_num)
                 if step_num not in target_steps:
                     return None
                 is_tuple = isinstance(output, tuple)
