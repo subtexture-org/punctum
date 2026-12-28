@@ -457,7 +457,8 @@ pub fn router(app: Shared) -> Router {
         )
         .route(
             "/punctum/{org}/{store}/krea2/dit-bridge/calibrate",
-            post(post_krea2_dit_bridge_calibrate),
+            post(post_krea2_dit_bridge_calibrate)
+                .layer(axum::extract::DefaultBodyLimit::max(128 * 1024 * 1024)),
         )
         .route("/punctum/{org}/{store}/krea2/steer", get(get_krea2_steer))
         .route(
