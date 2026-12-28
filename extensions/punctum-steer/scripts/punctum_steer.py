@@ -31,6 +31,7 @@ import threading
 from typing import Any
 import urllib.parse
 import urllib.request
+import weakref
 
 import gradio as gr
 import numpy as np
@@ -40,15 +41,18 @@ from pydantic import BaseModel, Field
 
 from modules import prompt_parser, script_callbacks, scripts, shared
 
-EXTENSION_VERSION = "0.4.0"
+EXTENSION_VERSION = "0.4.1"
 KREA2_TAP_LAYERS = [2, 5, 8, 11, 14, 17, 20, 23, 26, 29, 32, 35]
 DEFAULT_TAPS = [7, 8, 9, 10]  # layers [23, 26, 29, 32] (64%-89% depth)
 DEFAULT_DIT_STEER_STEPS = [2, 3, 4, 5]  # mid-denoising visual craft window (skip step 1 & steps 6..8)
 DEFAULT_INLINE_ETA = 0.20
 DEFAULT_INLINE_DIT_ETA = 0.08
+STEER_TOKEN_CHUNK = 2048  # caps transient fp32 VRAM in DiT steering to <64 MB so Forge never drops into CPU offload
 MAX_DIT_CAPTURES = 64
 
 _PUNCTUM_TAG_RE = re.compile(r"<punctum:([^<>]+)>", re.IGNORECASE)
+_PRESET_LOCK = threading.Lock()
+_PRESET_CACHE: dict[str, tuple[int, dict[str, Any]]] = {}
 
 _DIT_LOCK = threading.Lock()
 _DIT_CAPTURES: OrderedDict[str, dict[str, Any]] = OrderedDict()
@@ -84,19 +88,21 @@ def _infer_latent_hw(p, x: torch.Tensor | None) -> tuple[int, int, int, int]:
     return bsz, channels, lat_h, lat_w
 
 
-def _current_denoising_step(p, fallback_call_index: int) -> int:
-    """Return 1-indexed denoising step from `p.sampler.model_wrap_cfg.step` (`CFGDenoiser.step`).
+def _make_step_reader(p):
+    """Build a zero-strong-reference step reader using a weakref to `p` so hook closures never pin `p` in RAM."""
+    p_ref = weakref.ref(p)
 
-    `CFGDenoiser.step` is 0-indexed throughout the entire denoiser call (shared across
-    cond/uncond) and increments only at the end of the call, avoiding `shared.state.sampling_step`'s
-    1-step callback lag.
-    """
-    sampler = getattr(p, "sampler", None)
-    wrap_cfg = getattr(sampler, "model_wrap_cfg", None)
-    cfg_step = getattr(wrap_cfg, "step", None)
-    if isinstance(cfg_step, int) and cfg_step >= 0:
-        return cfg_step + 1
-    return fallback_call_index
+    def read_step(fallback_call_index: int) -> int:
+        p_obj = p_ref()
+        if p_obj is not None:
+            sampler = getattr(p_obj, "sampler", None)
+            wrap_cfg = getattr(sampler, "model_wrap_cfg", None)
+            cfg_step = getattr(wrap_cfg, "step", None)
+            if isinstance(cfg_step, int) and cfg_step >= 0:
+                return cfg_step + 1
+        return fallback_call_index
+
+    return read_step
 
 
 def _pool_dit_image_tokens(
@@ -158,34 +164,35 @@ def _decode_f16le_b64(b64: str) -> torch.Tensor:
 def _spherical_steer_tokens(
     tokens: torch.Tensor, steer_unit: torch.Tensor, eta: float
 ) -> torch.Tensor:
-    """Apply norm-preserving tangential rotation on S^{D-1} to token matrix `[seq, D]`.
+    """Apply norm-preserving tangential rotation on S^{D-1} to token matrix `[N, D]`.
 
-    For each token h:
-      h_hat = h / ||h||
-      tangent = v_hat - (h_hat . v_hat) * h_hat
-      h' = ||h|| * norm(h_hat + eta * tangent)
-
-    Preserves exact per-token L2 norm ||h'||_2 == ||h||_2 to avoid saturation artifacts.
+    Processes in fixed `STEER_TOKEN_CHUNK` row slices under `torch.no_grad()` so large
+    2K/batch DiT spatial token matrices (`N ~ 12k..50k, D = 6144`) never spike PyTorch's
+    CUDA caching allocator or push Forge-Neo into partial CPU-offload mode.
     """
-    orig_dtype = tokens.dtype
-    h = tokens.float()
-    norms = torch.linalg.norm(h, dim=-1, keepdim=True)
-    safe_norms = norms.clamp(min=1e-8)
-    h_hat = h / safe_norms
+    with torch.no_grad():
+        orig_dtype = tokens.dtype
+        n_rows = int(tokens.shape[0])
+        out = torch.empty_like(tokens)
+        v = steer_unit.to(device=tokens.device, dtype=torch.float32)
+        v_hat = v / torch.linalg.norm(v).clamp(min=1e-8)
+        eta_f = float(eta)
 
-    v = steer_unit.to(device=h.device, dtype=torch.float32)
-    v_norm = torch.linalg.norm(v).clamp(min=1e-8)
-    v_hat = v / v_norm
-
-    proj = (h_hat * v_hat).sum(dim=-1, keepdim=True)
-    tangent = v_hat - proj * h_hat
-    rotated = h_hat + float(eta) * tangent
-    rotated = rotated / torch.linalg.norm(rotated, dim=-1, keepdim=True).clamp(min=1e-8)
-    out = rotated * norms
-    # Leave zero/padding tokens untouched.
-    mask = (norms > 1e-7).to(out.dtype)
-    out = out * mask + h * (1.0 - mask)
-    return out.to(orig_dtype)
+        for start in range(0, n_rows, STEER_TOKEN_CHUNK):
+            end = min(start + STEER_TOKEN_CHUNK, n_rows)
+            h = tokens[start:end].float()
+            norms = torch.linalg.norm(h, dim=-1, keepdim=True)
+            active = norms.squeeze(-1) > 1e-7
+            h_hat = h / norms.clamp(min=1e-8)
+            proj = (h_hat * v_hat).sum(dim=-1, keepdim=True)
+            # In-place fused tangent step: rotated = h_hat + eta * (v_hat - proj * h_hat)
+            rotated = h_hat.mul_(1.0 - eta_f * proj).add_(v_hat, alpha=eta_f)
+            rotated.div_(torch.linalg.norm(rotated, dim=-1, keepdim=True).clamp(min=1e-8))
+            rotated.mul_(norms)
+            if not bool(active.all()):
+                rotated = torch.where(active.unsqueeze(-1), rotated, h)
+            out[start:end] = rotated.to(orig_dtype)
+        return out
 
 
 def _parse_steer_payload(
@@ -352,7 +359,16 @@ def _load_preset_file(target: str) -> dict[str, Any] | None:
         for fname in candidates:
             p = d / fname
             if p.is_file():
-                return json.loads(p.read_text(encoding="utf-8"))
+                key = str(p)
+                mtime_ns = p.stat().st_mtime_ns
+                with _PRESET_LOCK:
+                    cached = _PRESET_CACHE.get(key)
+                    if cached is not None and cached[0] == mtime_ns:
+                        return cached[1]
+                loaded = json.loads(p.read_text(encoding="utf-8"))
+                with _PRESET_LOCK:
+                    _PRESET_CACHE[key] = (mtime_ns, loaded)
+                return loaded
     return None
 
 
@@ -587,6 +603,7 @@ class PunctumSteerScript(scripts.Script):
             "blocks": {str(b): {} for b in valid_blocks},
         }
         self._active_capture = record
+        read_step = _make_step_reader(p)
 
         def make_hook(block_idx: int):
             b_key = str(block_idx)
@@ -594,7 +611,7 @@ class PunctumSteerScript(scripts.Script):
             def hook(_module, _inp, output):
                 call_num = record["totalCallsByBlock"][b_key] + 1
                 record["totalCallsByBlock"][b_key] = call_num
-                step_num = _current_denoising_step(p, call_num)
+                step_num = read_step(call_num)
                 if step_num not in target_steps:
                     return
                 if str(step_num) in record["blocks"][b_key]:
@@ -660,12 +677,17 @@ class PunctumSteerScript(scripts.Script):
         total_clamped = max(-0.25, min(0.25, float(dit_eta)))
         eta_per_block = total_clamped / float(len(valid_blocks))
         calls_by_block: dict[int, int] = {b: 0 for b in valid_blocks}
+        read_step = _make_step_reader(p)
 
         def make_steer_hook(block_idx: int, v_vec: torch.Tensor):
+            # Keep `v_vec` on CPU (`24 KB`) and move only the 6144-float vector per active step
+            # so hook closures hold zero persistent GPU memory.
+            v_cpu = v_vec.detach().cpu()
+
             def hook(_module, _inp, output):
                 call_num = calls_by_block[block_idx] + 1
                 calls_by_block[block_idx] = call_num
-                step_num = _current_denoising_step(p, call_num)
+                step_num = read_step(call_num)
                 if step_num not in target_steps:
                     return None
                 is_tuple = isinstance(output, tuple)
@@ -676,16 +698,17 @@ class PunctumSteerScript(scripts.Script):
                 if int(tensor.shape[1]) < imglen:
                     return None
                 bsz, _seq_len, dim = [int(v) for v in tensor.shape]
-                if v_vec.numel() != dim:
+                if v_cpu.numel() != dim:
                     raise ValueError(
-                        f"Punctum DiT Steer vector dim {v_vec.numel()} != block {block_idx} dim {dim}"
+                        f"Punctum DiT Steer vector dim {v_cpu.numel()} != block {block_idx} dim {dim}"
                     )
-                cloned = tensor.clone()
-                tail_flat = cloned[:, -imglen:, :].reshape(-1, dim)
-                steered_tail = _spherical_steer_tokens(
-                    tail_flat, v_vec, eta_per_block
-                ).reshape(bsz, imglen, dim)
-                cloned[:, -imglen:, :] = steered_tail
+                with torch.no_grad():
+                    cloned = tensor.detach().clone()
+                    tail_flat = cloned[:, -imglen:, :].reshape(-1, dim)
+                    steered_tail = _spherical_steer_tokens(
+                        tail_flat, v_cpu, eta_per_block
+                    ).reshape(bsz, imglen, dim)
+                    cloned[:, -imglen:, :] = steered_tail
                 if is_tuple:
                     return (cloned, *output[1:])
                 if is_list:
@@ -770,8 +793,12 @@ class PunctumSteerScript(scripts.Script):
         if dit_capture_json:
             self._attach_dit_capture(p, kwargs.get("x"), dit_capture_json)
 
-        if not enabled and self._inline_override is not None:
-            eta, vector_b64, tap_indices, _raw_tag = self._inline_override
+        # Consume and clear `_inline_override` immediately so an interrupted/errored render
+        # can never leave a stale inline override behind for the next job.
+        inline_ov = self._inline_override
+        self._inline_override = None
+        if not enabled and inline_ov is not None:
+            eta, vector_b64, tap_indices, _raw_tag = inline_ov
             enabled = True
 
         if not enabled:
@@ -860,10 +887,12 @@ class PunctumSteerScript(scripts.Script):
     def post_sample(self, p, ps, *args, **kwargs):
         self._restore_schedules()
         self._cleanup_dit_hooks(commit=True)
+        self._inline_override = None
 
     def postprocess_batch(self, p, *args, **kwargs):
         self._restore_schedules()
         self._cleanup_dit_hooks(commit=True)
+        self._inline_override = None
 
     def postprocess(self, p, processed, *args, **kwargs):
         self._restore_schedules()
