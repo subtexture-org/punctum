@@ -22,9 +22,15 @@ from __future__ import annotations
 
 import base64
 from collections import OrderedDict
+import hashlib
 import json
+import os
+from pathlib import Path
+import re
 import threading
 from typing import Any
+import urllib.parse
+import urllib.request
 
 import gradio as gr
 import numpy as np
@@ -34,11 +40,15 @@ from pydantic import BaseModel, Field
 
 from modules import prompt_parser, script_callbacks, scripts, shared
 
-EXTENSION_VERSION = "0.3.1"
+EXTENSION_VERSION = "0.4.0"
 KREA2_TAP_LAYERS = [2, 5, 8, 11, 14, 17, 20, 23, 26, 29, 32, 35]
 DEFAULT_TAPS = [7, 8, 9, 10]  # layers [23, 26, 29, 32] (64%-89% depth)
 DEFAULT_DIT_STEER_STEPS = [2, 3, 4, 5]  # mid-denoising visual craft window (skip step 1 & steps 6..8)
+DEFAULT_INLINE_ETA = 0.20
+DEFAULT_INLINE_DIT_ETA = 0.08
 MAX_DIT_CAPTURES = 64
+
+_PUNCTUM_TAG_RE = re.compile(r"<punctum:([^<>]+)>", re.IGNORECASE)
 
 _DIT_LOCK = threading.Lock()
 _DIT_CAPTURES: OrderedDict[str, dict[str, Any]] = OrderedDict()
@@ -244,12 +254,242 @@ def _parse_steer_payload(
     return {t: vec for t in taps}, {}, 0.0, list(DEFAULT_DIT_STEER_STEPS), {}
 
 
+def _preset_search_dirs() -> list[Path]:
+    dirs: list[Path] = []
+    env_dir = os.environ.get("PUNCTUM_PRESETS_DIR", "").strip()
+    if env_dir:
+        dirs.append(Path(env_dir))
+    # extensions/punctum-steer/scripts/punctum_steer.py -> extensions/punctum-steer/presets
+    ext_root = Path(__file__).resolve().parent.parent
+    dirs.append(ext_root / "presets")
+    home = Path.home()
+    dirs.append(home / ".local" / "share" / "subtexture" / "punctum" / "presets")
+    return dirs
+
+
+def _is_float(s: str) -> bool:
+    try:
+        v = float(s)
+        return bool(np.isfinite(v))
+    except Exception:
+        return False
+
+
+def _parse_inline_tag_body(
+    body: str,
+) -> tuple[str, list[tuple[str, float]], float | None, float | None]:
+    """Parse `<punctum:...>` inner body into `(target, axes_weights, explicit_eta, explicit_dit_eta)`.
+
+    Supported forms:
+      - `<punctum:preset>` -> target='preset', [('punctum', 0.20)], eta=0.20, dit_eta=None
+      - `<punctum:preset:0.20>` -> target='preset', [('punctum', 0.20)], eta=0.20, dit_eta=None
+      - `<punctum:preset:0.20:0.08>` (or `:0`) -> explicit Stage 1 eta + Stage 2 dit_eta
+      - `<punctum:preset:arousal>` -> single named axis at default eta 0.20
+      - `<punctum:preset:arousal=0.18,weirdness=0.10>` (optional trailing `:0.08` or `:dit=0.08`)
+    """
+    parts = [p.strip() for p in body.split(":") if p.strip() != ""]
+    if not parts:
+        raise ValueError("empty <punctum:...> tag")
+    target = parts[0]
+    if len(parts) == 1:
+        return target, [("punctum", DEFAULT_INLINE_ETA)], DEFAULT_INLINE_ETA, None
+
+    explicit_dit_eta: float | None = None
+    rest = parts[1:]
+
+    # Check optional trailing `dit=<val>` or third positional float `<eta>:<dit_eta>`
+    if len(rest) >= 2 and rest[-1].lower().startswith("dit="):
+        explicit_dit_eta = float(rest[-1].split("=", 1)[1])
+        rest = rest[:-1]
+    elif len(rest) == 2 and _is_float(rest[0]) and _is_float(rest[1]):
+        eta_val = float(rest[0])
+        explicit_dit_eta = float(rest[1])
+        return target, [("punctum", eta_val)], eta_val, explicit_dit_eta
+    elif len(rest) == 2 and not _is_float(rest[0]) and _is_float(rest[1]):
+        # e.g. `<punctum:preset:arousal:0.18>` or `<punctum:preset:arousal=0.18,weirdness=0.10:0.06>`
+        if "=" in rest[0] or "," in rest[0]:
+            explicit_dit_eta = float(rest[1])
+            rest = [rest[0]]
+        else:
+            ax_name = rest[0].lower()
+            eta_val = float(rest[1])
+            return target, [(ax_name, eta_val)], eta_val, None
+    elif len(rest) == 3 and not _is_float(rest[0]) and _is_float(rest[1]) and _is_float(rest[2]):
+        # e.g. `<punctum:preset:arousal:0.20:0.08>`
+        ax_name = rest[0].lower()
+        eta_val = float(rest[1])
+        explicit_dit_eta = float(rest[2])
+        return target, [(ax_name, eta_val)], eta_val, explicit_dit_eta
+
+    spec = rest[0]
+    if _is_float(spec):
+        eta_val = float(spec)
+        return target, [("punctum", eta_val)], eta_val, explicit_dit_eta
+
+    axes_weights: list[tuple[str, float]] = []
+    for item in spec.split(","):
+        tok = item.strip()
+        if not tok:
+            continue
+        if "=" in tok:
+            k_ax, v_str = tok.split("=", 1)
+            axes_weights.append((k_ax.strip().lower(), float(v_str.strip())))
+        else:
+            axes_weights.append((tok.lower(), DEFAULT_INLINE_ETA))
+    if not axes_weights:
+        axes_weights = [("punctum", DEFAULT_INLINE_ETA)]
+    return target, axes_weights, None, explicit_dit_eta
+
+
+def _load_preset_file(target: str) -> dict[str, Any] | None:
+    safe_slug = target.strip().strip("/").replace("/", "__")
+    candidates = [f"{safe_slug}.json"]
+    if "/" in target:
+        short = target.rsplit("/", 1)[-1].strip()
+        if short:
+            candidates.append(f"{short}.json")
+    for d in _preset_search_dirs():
+        for fname in candidates:
+            p = d / fname
+            if p.is_file():
+                return json.loads(p.read_text(encoding="utf-8"))
+    return None
+
+
+def _resolve_from_preset(
+    preset: dict[str, Any],
+    target: str,
+    axes_weights: list[tuple[str, float]],
+    explicit_eta: float | None,
+    explicit_dit_eta: float | None,
+) -> tuple[float, str, str]:
+    """Blend per-axis Stage 1 (`taps`) and Stage 2 (`dit`) vectors from a local preset file."""
+    axes_dict = preset.get("axes") or {}
+    blended_taps: dict[str, np.ndarray] = {}
+    blended_dit: dict[str, np.ndarray] = {}
+    active_specs: list[str] = []
+    sq_weight_sum = 0.0
+
+    for ax_name, w in axes_weights:
+        if abs(w) < 1e-7:
+            continue
+        ax_entry = axes_dict.get(ax_name)
+        if ax_entry is None:
+            raise ValueError(
+                f"Preset '{target}' has no axis '{ax_name}' (available: {', '.join(sorted(axes_dict.keys()))})"
+            )
+        active_specs.append(f"{ax_name}:{w:.2f}")
+        sq_weight_sum += w * w
+        for t_key, b64 in (ax_entry.get("taps") or {}).items():
+            vec = _decode_f16le_b64(b64).numpy()
+            blended_taps[t_key] = blended_taps.get(t_key, np.zeros_like(vec)) + float(w) * vec
+        for d_key, b64 in (ax_entry.get("dit") or {}).items():
+            vec = _decode_f16le_b64(b64).numpy()
+            blended_dit[d_key] = blended_dit.get(d_key, np.zeros_like(vec)) + float(w) * vec
+
+    if not blended_taps:
+        raise ValueError(f"Preset '{target}' produced no active tap vectors")
+
+    natural_eta = float(sq_weight_sum ** 0.5)
+    # Sign of single-axis negative weight (e.g. `<punctum:preset:-0.20>`) is already baked into
+    # `float(w) * vec`, so `final_eta` stays positive when `explicit_eta` is negative!
+    final_eta = abs(explicit_eta) if explicit_eta is not None else natural_eta
+    final_eta = max(-0.25, min(0.25, final_eta))
+
+    if explicit_dit_eta is not None:
+        final_dit_eta = max(-0.25, min(0.25, float(explicit_dit_eta)))
+    elif blended_dit and abs(final_eta) >= 1e-6:
+        scale = min(1.5, abs(final_eta) / DEFAULT_INLINE_ETA)
+        final_dit_eta = round(DEFAULT_INLINE_DIT_ETA * scale, 4)
+    else:
+        final_dit_eta = 0.0
+
+    vmap: dict[str, Any] = {}
+    tap_ids: list[int] = []
+    h = hashlib.sha256()
+    judge_label = str(preset.get("judge") or target)
+    axes_label = ",".join(active_specs)
+    h.update(judge_label.encode("utf-8"))
+    h.update(axes_label.encode("utf-8"))
+
+    for t_key in sorted(blended_taps.keys(), key=lambda s: int(s)):
+        arr = blended_taps[t_key]
+        nm = float(np.linalg.norm(arr))
+        if nm <= 1e-8:
+            continue
+        b64 = _encode_f16le_b64(arr / nm)
+        vmap[t_key] = b64
+        tap_ids.append(int(t_key))
+        h.update(t_key.encode("utf-8"))
+        h.update(b64.encode("ascii"))
+
+    if abs(final_dit_eta) >= 1e-6 and blended_dit:
+        for d_key in sorted(blended_dit.keys()):
+            arr = blended_dit[d_key]
+            nm = float(np.linalg.norm(arr))
+            if nm <= 1e-8:
+                continue
+            b64 = _encode_f16le_b64(arr / nm)
+            key_out = d_key if d_key.startswith("dit_") else f"dit_{d_key}"
+            vmap[key_out] = b64
+            h.update(key_out.encode("utf-8"))
+            h.update(b64.encode("ascii"))
+        vmap["_dit_eta"] = round(final_dit_eta, 4)
+        vmap["_dit_steps"] = list(preset.get("ditSteps") or DEFAULT_DIT_STEER_STEPS)
+
+    digest = h.hexdigest()[:12]
+    meta_obj: dict[str, Any] = {
+        "judge": judge_label,
+        "axes": axes_label,
+        "digest": digest,
+    }
+    if preset.get("bridgeDigest"):
+        meta_obj["bridgeDigest"] = preset["bridgeDigest"]
+    if preset.get("ditBridgeDigest") and abs(final_dit_eta) >= 1e-6:
+        meta_obj["ditBridgeDigest"] = preset["ditBridgeDigest"]
+    vmap["_meta"] = meta_obj
+    taps_csv = ",".join(str(t) for t in tap_ids)
+    return final_eta, json.dumps(vmap), taps_csv
+
+
+def _resolve_inline_punctum_tag(body: str) -> tuple[float, str, str]:
+    """Resolve `<punctum:...>` from local `presets/*.json` first, then `PUNCTUM_URL` if set."""
+    target, axes_weights, explicit_eta, explicit_dit_eta = _parse_inline_tag_body(body)
+    preset = _load_preset_file(target)
+    if preset is not None:
+        return _resolve_from_preset(preset, target, axes_weights, explicit_eta, explicit_dit_eta)
+
+    punctum_url = os.environ.get("PUNCTUM_URL", "http://127.0.0.1:7404").rstrip("/")
+    org_store = target if "/" in target else f"roland/{target}"
+    axes_q = ",".join(f"{a}:{w}" for a, w in axes_weights)
+    qs: dict[str, str] = {"axes": axes_q}
+    if explicit_eta is not None:
+        qs["eta"] = str(explicit_eta)
+    if explicit_dit_eta is not None:
+        qs["ditEta"] = str(explicit_dit_eta)
+    url = f"{punctum_url}/punctum/{org_store}/krea2/steer?{urllib.parse.urlencode(qs)}"
+    with urllib.request.urlopen(url, timeout=15) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+    taps_csv = ",".join(str(t) for t in (data.get("taps") or [8]))
+    return float(data["eta"]), str(data["vectorMapJson"]), taps_csv
+
+
+def _strip_punctum_tags(text: str) -> tuple[str, list[str]]:
+    found = [m.group(1).strip() for m in _PUNCTUM_TAG_RE.finditer(text or "")]
+    if not found:
+        return text, []
+    cleaned = _PUNCTUM_TAG_RE.sub("", text)
+    cleaned = re.sub(r"  +", " ", cleaned).strip()
+    return cleaned, found
+
+
 class PunctumSteerScript(scripts.Script):
     def __init__(self):
         super().__init__()
         self._schedule_backups: list[tuple[list[Any], list[Any]]] = []
         self._dit_handles: list[Any] = []
         self._active_capture: dict[str, Any] | None = None
+        self._inline_override: tuple[float, str, str, str] | None = None
 
     def _restore_schedules(self) -> None:
         for sched_list, original in self._schedule_backups:
@@ -462,6 +702,56 @@ class PunctumSteerScript(scripts.Script):
             )
         return valid_blocks
 
+    def process(
+        self,
+        p,
+        enabled=False,
+        eta=0.0,
+        vector_b64="",
+        tap_indices="8",
+        dit_capture_json="",
+    ):
+        """Strip `<punctum:...>` tags from prompts BEFORE text tokenization and resolve vectors."""
+        self._inline_override = None
+        all_found: list[str] = []
+
+        if isinstance(getattr(p, "prompt", None), str):
+            cleaned, tags = _strip_punctum_tags(p.prompt)
+            if tags:
+                p.prompt = cleaned
+                all_found.extend(tags)
+
+        all_prompts = getattr(p, "all_prompts", None)
+        if isinstance(all_prompts, list):
+            for idx, pr in enumerate(all_prompts):
+                if isinstance(pr, str):
+                    cleaned, tags = _strip_punctum_tags(pr)
+                    if tags:
+                        all_prompts[idx] = cleaned
+                        if not all_found:
+                            all_found.extend(tags)
+
+        hr_prompt = getattr(p, "hr_prompt", None)
+        if isinstance(hr_prompt, str):
+            cleaned, _ = _strip_punctum_tags(hr_prompt)
+            p.hr_prompt = cleaned
+
+        all_hr_prompts = getattr(p, "all_hr_prompts", None)
+        if isinstance(all_hr_prompts, list):
+            for idx, pr in enumerate(all_hr_prompts):
+                if isinstance(pr, str):
+                    cleaned, _ = _strip_punctum_tags(pr)
+                    all_hr_prompts[idx] = cleaned
+
+        if not all_found:
+            return
+
+        tag_body = all_found[0]
+        raw_tag = f"<punctum:{tag_body}>"
+        resolved_eta, resolved_json, resolved_taps = _resolve_inline_punctum_tag(tag_body)
+        self._inline_override = (resolved_eta, resolved_json, resolved_taps, raw_tag)
+        p.extra_generation_params["Punctum Tag"] = raw_tag
+
     def process_before_every_sampling(
         self,
         p,
@@ -479,6 +769,10 @@ class PunctumSteerScript(scripts.Script):
 
         if dit_capture_json:
             self._attach_dit_capture(p, kwargs.get("x"), dit_capture_json)
+
+        if not enabled and self._inline_override is not None:
+            eta, vector_b64, tap_indices, _raw_tag = self._inline_override
+            enabled = True
 
         if not enabled:
             return
@@ -574,6 +868,7 @@ class PunctumSteerScript(scripts.Script):
     def postprocess(self, p, processed, *args, **kwargs):
         self._restore_schedules()
         self._cleanup_dit_hooks(commit=True)
+        self._inline_override = None
 
 
 class PunctumEncodeRequest(BaseModel):
