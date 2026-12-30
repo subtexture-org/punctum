@@ -75,15 +75,15 @@ impl Default for ConsensusConfig {
             latency_weighting: false,
             spokes: vec![
                 ConsensusSpokeSpec {
-                    name: "qwen3-vl".into(),
-                    index: crate::config::DEFAULT_PRIMARY_INDEX.into(),
-                    family: "qwen3-vl".into(),
-                    role: SpokeRole::Core,
-                    optional: false,
-                },
-                ConsensusSpokeSpec {
                     name: "qwen3-vl-8b".into(),
                     index: crate::config::DEFAULT_QWEN8B_INDEX.into(),
+                    family: "qwen3-vl".into(),
+                    role: SpokeRole::Core,
+                    optional: true,
+                },
+                ConsensusSpokeSpec {
+                    name: "qwen3-vl".into(),
+                    index: crate::config::DEFAULT_QWEN2B_INDEX.into(),
                     family: "qwen3-vl".into(),
                     role: SpokeRole::Core,
                     optional: true,

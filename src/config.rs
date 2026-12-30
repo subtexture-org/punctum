@@ -19,8 +19,9 @@ pub const DEFAULT_SYRINX_PORT: u16 = 7400;
 pub const DEFAULT_PAN_PORT: u16 = 7403;
 pub const DEFAULT_IRIS_PORT: u16 = 7406;
 
-pub const DEFAULT_PRIMARY_INDEX: &str = "qwen3-vl-embedding-2b";
+pub const DEFAULT_PRIMARY_INDEX: &str = "qwen3-vl-embedding-8b";
 pub const DEFAULT_QWEN8B_INDEX: &str = "qwen3-vl-embedding-8b";
+pub const DEFAULT_QWEN2B_INDEX: &str = "qwen3-vl-embedding-2b";
 pub const DEFAULT_DINO_INDEX: &str = "dinov3-vith16plus-s512-clsmean";
 pub const DEFAULT_SIGLIP2_INDEX: &str = "siglip2-so400m-patch14-384";
 pub const DEFAULT_TOPIQ_NR_INDEX: &str = "topiq-nr";
@@ -64,14 +65,14 @@ fn default_min_coverage() -> f64 {
 pub fn default_embeddings() -> Vec<EmbeddingSpec> {
     vec![
         EmbeddingSpec {
-            index: DEFAULT_PRIMARY_INDEX.into(),
-            min_coverage: 0.0,
+            index: DEFAULT_QWEN8B_INDEX.into(),
+            min_coverage: 0.80,
             l2_lambda: None,
             optional: false,
             raw: false,
         },
         EmbeddingSpec {
-            index: DEFAULT_QWEN8B_INDEX.into(),
+            index: DEFAULT_QWEN2B_INDEX.into(),
             min_coverage: 0.80,
             l2_lambda: None,
             optional: true,

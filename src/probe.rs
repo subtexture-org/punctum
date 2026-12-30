@@ -161,8 +161,10 @@ pub struct ImageAttribution {
 
 pub fn channel_slug_for_index(index: &str) -> String {
     match index {
-        "qwen3-vl-embedding-2b" => "scene".into(),
+        "qwen3-vl-embedding-8b" | "qwen3-vl-embedding-2b" => "scene".into(),
         "dinov3-vith16plus-s512-clsmean" => "composition".into(),
+        "siglip2-so400m-patch14-384" => "semantics-vis".into(),
+        "topiq-nr" => "quality".into(),
         "color-light-craft-v1" => "light-color".into(),
         "pose-depth-geo-v1" => "pose-framing".into(),
         "buffalo-l-primary-v1" => "identity".into(),
