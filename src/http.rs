@@ -1645,6 +1645,8 @@ struct Krea2CalibrateLiveRequest {
     #[serde(default)]
     axis: Option<String>,
     #[serde(default)]
+    pan_store: Option<String>,
+    #[serde(default)]
     encode_url: Option<String>,
     #[serde(default)]
     taps: Option<Vec<usize>>,
@@ -1909,6 +1911,7 @@ async fn post_krea2_bridge_calibrate(
         .unwrap_or_else(|| "prompt_or_caption".to_string());
     let max_anchors = req.max_anchors.unwrap_or(1500).clamp(64, 3000);
     let batch_size = req.batch_size.unwrap_or(32).clamp(1, 64);
+    let pan_store = req.pan_store.clone();
     let caller_auth = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
@@ -1927,6 +1930,7 @@ async fn post_krea2_bridge_calibrate(
             &text_source,
             max_anchors,
             batch_size,
+            pan_store.as_deref(),
         )?;
         bridge.save_to_path(&save_path)?;
         Ok(bridge)
@@ -2163,6 +2167,7 @@ async fn post_text_bridge_calibrate(
         .unwrap_or_else(|| "prompt_or_caption".to_string());
     let max_anchors = req.max_anchors.unwrap_or(1500).clamp(64, 3000);
     let batch_size = req.batch_size.unwrap_or(32).clamp(1, 64);
+    let pan_store = req.pan_store.clone();
     let caller_auth = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
@@ -2181,6 +2186,7 @@ async fn post_text_bridge_calibrate(
             &text_source,
             max_anchors,
             batch_size,
+            pan_store.as_deref(),
         )?;
         bridge.save_to_path(&save_path)?;
         Ok(bridge)
@@ -2310,6 +2316,7 @@ async fn post_rerank_bridge_calibrate(
         .unwrap_or_else(|| "prompt_or_caption".to_string());
     let max_anchors = req.max_anchors.unwrap_or(1200).clamp(64, 3000);
     let batch_size = req.batch_size.unwrap_or(32).clamp(1, 64);
+    let pan_store = req.pan_store.clone();
     let caller_auth = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
@@ -2329,6 +2336,7 @@ async fn post_rerank_bridge_calibrate(
                 &text_source,
                 max_anchors,
                 batch_size,
+                pan_store.as_deref(),
             )?;
             bridge.save_to_path(&save_path)?;
             Ok(bridge)

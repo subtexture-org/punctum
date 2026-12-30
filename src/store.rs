@@ -2541,45 +2541,94 @@ impl PunctumStore {
         text_source: &str,
         max_anchors: usize,
         batch_size: usize,
+        pan_store_override: Option<&str>,
     ) -> anyhow::Result<crate::compass::Krea2CompassBridge> {
         let axis_slug = canonical_axis_slug(axis);
-        let probes = self.ensure_probes_for_axis(pan, &axis_slug)?;
-        let best_probe = probes
-            .iter()
-            .filter(|(_, p)| p.consensus_workspace().is_some())
-            .max_by_key(|(k, p)| {
-                (
-                    p.consensus_diagnostics()
-                        .map(|d| d.anchors_used)
-                        .unwrap_or(0),
-                    k.len(),
-                    (*k).clone(),
-                )
-            })
-            .map(|(_, p)| p)
-            .ok_or_else(|| anyhow::anyhow!("no active consensus probe fitted for axis '{axis_slug}'"))?;
-        let ws = best_probe
-            .consensus_workspace()
-            .ok_or_else(|| anyhow::anyhow!("consensus workspace unavailable"))?;
 
-        let candidate_iris = self.anchor_ids_for_axis(&axis_slug, max_anchors);
-        if candidate_iris.len() < 32 {
-            anyhow::bail!(
-                "only {} judged anchors on axis '{axis_slug}' (need at least 32)",
-                candidate_iris.len()
-            );
-        }
-        let texts_map = pan.fetch_image_texts(&candidate_iris, text_source);
-        let pairs: Vec<(String, String)> = candidate_iris
-            .iter()
-            .filter_map(|iri| texts_map.get(iri).map(|txt| (iri.clone(), txt.clone())))
-            .collect();
-        if pairs.len() < 32 {
-            anyhow::bail!(
-                "only {} anchors had text for source '{text_source}' (need at least 32)",
-                pairs.len()
-            );
-        }
+        let (source_label, owned_ws, pairs, vectors_by_index) =
+            if let Some(target_pan_store) = pan_store_override.map(str::trim).filter(|s| !s.is_empty()) {
+                let pairs = pan.sample_store_anchor_texts(target_pan_store, text_source, max_anchors)?;
+                if pairs.len() < 32 {
+                    anyhow::bail!(
+                        "Pan store '{target_pan_store}' returned only {} anchors with text for '{text_source}' (need at least 32)",
+                        pairs.len()
+                    );
+                }
+                let active_on_store: HashSet<String> = pan
+                    .refresh_stores(15)
+                    .iter()
+                    .find(|st| st.slug == target_pan_store)
+                    .map(|st| {
+                        pan.active_indexes_for_store(st)
+                            .into_iter()
+                            .map(|(n, _)| n)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let spoke_names: Vec<String> = pan
+                    .consensus()
+                    .spokes
+                    .iter()
+                    .filter(|sp| active_on_store.is_empty() || active_on_store.contains(&sp.index))
+                    .map(|sp| sp.index.clone())
+                    .collect();
+                let iris_vec: Vec<String> = pairs.iter().map(|(iri, _)| iri.clone()).collect();
+                let vecs = pan.fetch_multi_index_vectors(&spoke_names, &iris_vec);
+                let ws = crate::consensus::ConsensusWorkspace::fit(&vecs, pan.consensus())
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "failed to fit multi-spoke consensus workspace on Pan store '{target_pan_store}'"
+                        )
+                    })?;
+                (target_pan_store.to_string(), ws, pairs, vecs)
+            } else {
+                let probes = self.ensure_probes_for_axis(pan, &axis_slug)?;
+                let best_probe = probes
+                    .iter()
+                    .filter(|(_, p)| p.consensus_workspace().is_some())
+                    .max_by_key(|(k, p)| {
+                        (
+                            p.consensus_diagnostics()
+                                .map(|d| d.anchors_used)
+                                .unwrap_or(0),
+                            k.len(),
+                            (*k).clone(),
+                        )
+                    })
+                    .map(|(_, p)| p)
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "no active consensus probe fitted for axis '{axis_slug}' (pass panStore to calibrate directly from a Pan corpus)"
+                        )
+                    })?;
+                let ws = best_probe
+                    .consensus_workspace()
+                    .cloned()
+                    .ok_or_else(|| anyhow::anyhow!("consensus workspace unavailable"))?;
+
+                let candidate_iris = self.anchor_ids_for_axis(&axis_slug, max_anchors);
+                if candidate_iris.len() < 32 {
+                    anyhow::bail!(
+                        "only {} judged anchors on axis '{axis_slug}' (need at least 32, or pass panStore)",
+                        candidate_iris.len()
+                    );
+                }
+                let texts_map = pan.fetch_image_texts(&candidate_iris, text_source);
+                let pairs: Vec<(String, String)> = candidate_iris
+                    .iter()
+                    .filter_map(|iri| texts_map.get(iri).map(|txt| (iri.clone(), txt.clone())))
+                    .collect();
+                if pairs.len() < 32 {
+                    anyhow::bail!(
+                        "only {} anchors had text for source '{text_source}' (need at least 32)",
+                        pairs.len()
+                    );
+                }
+                let spoke_names: Vec<String> = ws.spokes.iter().map(|s| s.index.clone()).collect();
+                let iris_vec: Vec<String> = pairs.iter().map(|(iri, _)| iri.clone()).collect();
+                let vecs = pan.fetch_multi_index_vectors(&spoke_names, &iris_vec);
+                (self.store_slug(), ws, pairs, vecs)
+            };
 
         let client = reqwest::blocking::Client::builder()
             .timeout(std::time::Duration::from_secs(180))
@@ -2643,10 +2692,6 @@ impl PunctumStore {
             }
         }
 
-        let spoke_names: Vec<String> = ws.spokes.iter().map(|s| s.index.clone()).collect();
-        let iris_vec: Vec<String> = pairs.iter().map(|(iri, _)| iri.clone()).collect();
-        let vectors_by_index = pan.fetch_multi_index_vectors(&spoke_names, &iris_vec);
-
         let mut taps_data: Vec<(usize, usize, Vec<(String, Vec<f32>)>)> =
             Vec::with_capacity(taps.len());
         for &ti in taps {
@@ -2656,10 +2701,10 @@ impl PunctumStore {
         }
 
         crate::compass::Krea2CompassBridge::fit_from_workspace_and_taps(
-            &self.store_slug(),
+            &source_label,
             &axis_slug,
             encode_url,
-            ws,
+            &owned_ws,
             &vectors_by_index,
             &taps_data,
             pan.consensus().rotation_null_draws.max(1000),

@@ -879,6 +879,108 @@ impl PanClient {
         out
     }
 
+    /// Deterministically sample up to `max_anchors` non-rejected `(image_iri, text)` pairs
+    /// directly from a Pan corpus store (`"{org}/{store}"`) so universal `M_core` Procrustes
+    /// bridges can be calibrated directly on a multimodal corpus without prior duel trials.
+    pub fn sample_store_anchor_texts(
+        &self,
+        pan_store: &str,
+        text_source: &str,
+        max_anchors: usize,
+    ) -> anyhow::Result<Vec<(String, String)>> {
+        let trimmed = pan_store.trim().trim_matches('/');
+        let Some((org, store)) = trimmed.split_once('/') else {
+            anyhow::bail!("expected Pan store slug '{{org}}/{{store}}', got '{pan_store}'");
+        };
+        let fetch_limit = (max_anchors.saturating_mul(4)).clamp(256, 8000);
+        let url = format!("{}/pan/{org}/{store}/sparql", self.pan_url);
+        let query = format!(
+            "PREFIX pan: <https://subtexture.org/ontology/pan/>\n\
+             SELECT ?img ?rp ?lc ?sc WHERE {{\n\
+               GRAPH ?g {{\n\
+                 ?img a pan:Image .\n\
+                 FILTER NOT EXISTS {{ ?img pan:isRejected true }}\n\
+                 OPTIONAL {{ ?img pan:renderPrompt ?rp }}\n\
+                 OPTIONAL {{ ?img pan:longCaption ?lc }}\n\
+                 OPTIONAL {{ ?img pan:shortCaption ?sc }}\n\
+               }}\n\
+             }} LIMIT {fetch_limit}"
+        );
+        let resp = self
+            .send_with_service_token(|c| {
+                c.post(&url)
+                    .timeout(Duration::from_secs(45))
+                    .header("Content-Type", "application/sparql-query")
+                    .header("Accept", "application/sparql-results+json")
+                    .body(query.clone())
+            })
+            .map_err(|e| anyhow::anyhow!("pand SPARQL request to {pan_store} failed: {e}"))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let txt = resp.text().unwrap_or_default();
+            anyhow::bail!("pand SPARQL on {pan_store} returned {status}: {txt}");
+        }
+        let val: serde_json::Value = resp.json()?;
+        let bindings = val
+            .get("results")
+            .and_then(|r| r.get("bindings"))
+            .and_then(|b| b.as_array())
+            .cloned()
+            .unwrap_or_default();
+
+        let mut by_iri: HashMap<String, String> = HashMap::new();
+        for row in &bindings {
+            let Some(img) = row
+                .get("img")
+                .and_then(|v| v.get("value"))
+                .and_then(|v| v.as_str())
+            else {
+                continue;
+            };
+            let canon = parse_pan_image_iri(img)
+                .map(|(o, s, id)| canonical_image_iri(&o, &s, &id))
+                .unwrap_or_else(|| img.to_string());
+            let rp = row
+                .get("rp")
+                .and_then(|v| v.get("value"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let lc = row
+                .get("lc")
+                .and_then(|v| v.get("value"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let sc = row
+                .get("sc")
+                .and_then(|v| v.get("value"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let chosen = match text_source {
+                "prompt_only" => rp,
+                "caption_only" => lc.or(sc),
+                _ => rp.or(lc).or(sc),
+            };
+            if let Some(txt) = chosen {
+                by_iri.entry(canon).or_insert_with(|| txt.to_string());
+            }
+        }
+        let mut pairs: Vec<(String, String)> = by_iri.into_iter().collect();
+        pairs.sort_by(|a, b| a.0.cmp(&b.0));
+        if pairs.len() > max_anchors && max_anchors > 0 {
+            let n = pairs.len();
+            let mut strided = Vec::with_capacity(max_anchors);
+            for i in 0..max_anchors {
+                let idx = i * n / max_anchors;
+                strided.push(pairs[idx].clone());
+            }
+            pairs = strided;
+        }
+        Ok(pairs)
+    }
+
     /// List image IRIs belonging to a Pan `ImageSet` (`org/store/set_id`) via `pand` SPARQL.
     pub fn fetch_imageset_iris(
         &self,
