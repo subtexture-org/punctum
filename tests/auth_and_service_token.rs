@@ -271,6 +271,8 @@ async fn permissive_vs_enforced_auth_gates_and_stores_redaction() {
         dit_bridge_path: tmp.path().join("krea2-dit-bridge.json"),
         text_bridge: RwLock::new(None),
         text_bridge_path: tmp.path().join("text-compass-bridge.json"),
+        rerank_bridge: RwLock::new(None),
+        rerank_bridge_path: tmp.path().join("rerank-compass-bridge.json"),
     });
 
     let base_url = spawn_server(punctum::http::router(Arc::clone(&app))).await;

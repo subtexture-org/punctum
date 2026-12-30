@@ -69,6 +69,10 @@ pub fn text_bridge_file() -> PathBuf {
     state_dir().join("text-compass-bridge.json")
 }
 
+pub fn rerank_bridge_file() -> PathBuf {
+    state_dir().join("rerank-compass-bridge.json")
+}
+
 #[cfg(test)]
 mod tests {
     #[test]

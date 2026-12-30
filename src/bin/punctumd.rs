@@ -363,6 +363,28 @@ async fn run() -> anyhow::Result<()> {
         }
     };
 
+    let rerank_bridge_path = punctum::rerank_bridge_file();
+    let loaded_rerank_bridge =
+        match punctum::compass::Krea2CompassBridge::load_from_path(&rerank_bridge_path) {
+            Ok(Some(b)) => {
+                eprintln!(
+                    "punctumd: loaded Rerank compass bridge {} ({} taps, source {})",
+                    b.bridge_digest,
+                    b.taps.len(),
+                    b.source_store
+                );
+                Some(Arc::new(b))
+            }
+            Ok(None) => None,
+            Err(e) => {
+                eprintln!(
+                    "punctumd: ignoring unreadable Rerank bridge at {}: {e}",
+                    rerank_bridge_path.display()
+                );
+                None
+            }
+        };
+
     let app = Arc::new(punctum::http::App {
         stores: RwLock::new(stores),
         store_roots,
@@ -381,6 +403,8 @@ async fn run() -> anyhow::Result<()> {
         dit_bridge_path,
         text_bridge: RwLock::new(loaded_text_bridge),
         text_bridge_path,
+        rerank_bridge: RwLock::new(loaded_rerank_bridge),
+        rerank_bridge_path,
     });
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", cfg.port)).await?;
     eprintln!("punctumd: listening on http://127.0.0.1:{}", cfg.port);
