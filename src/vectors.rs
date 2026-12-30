@@ -7,7 +7,10 @@
 //!   - `POST /pan/{org}/{store}/score` — in-place multi-index additive linear scoring
 //!     with live `pan:isRejected` exclusion and top / gray_zone / random slicing
 
-use crate::config::{EmbeddingSpec, DEFAULT_IRIS_PORT, DEFAULT_PRIMARY_INDEX};
+use crate::config::{
+    EmbeddingSpec, DEFAULT_IRIS_PORT, DEFAULT_PRIMARY_INDEX, DEFAULT_QWEN2B_INDEX,
+    DEFAULT_QWEN8B_INDEX,
+};
 use crate::service_token::ServiceToken;
 use half::f16;
 use serde::{Deserialize, Serialize};
@@ -18,7 +21,7 @@ use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 pub const DEFAULT_INDEX_NAME: &str = DEFAULT_PRIMARY_INDEX;
-pub const DEFAULT_DIM: usize = 2048;
+pub const DEFAULT_DIM: usize = 4096;
 
 #[derive(Clone, Debug)]
 pub struct PanStoreDir {
@@ -470,16 +473,45 @@ impl PanClient {
     }
 
     /// Select which configured embedding indexes are active for `st`, respecting
-    /// each `EmbeddingSpec::min_coverage` threshold against the primary index count.
+    /// each `EmbeddingSpec::min_coverage` threshold against the store's largest
+    /// populated core image index.
+    ///
+    /// Once `qwen3-vl-embedding-8b` reaches its coverage floor on a store, the
+    /// legacy `qwen3-vl-embedding-2b` index is omitted on that store so probes
+    /// use `8B` cleanly without fetching redundant `2B` vectors; stores still
+    /// backfilling `8B` seamlessly fall back to `2B` until `8B` catches up.
     pub fn active_indexes_for_store(&self, st: &PanStoreMeta) -> Vec<(String, usize)> {
-        let base_count = st
-            .indexes
-            .get(self.primary_index())
-            .map(|i| i.count)
+        let base_count = self
+            .embeddings
+            .iter()
+            .filter(|e| !e.raw)
+            .filter_map(|e| st.indexes.get(&e.index).map(|i| i.count))
+            .max()
             .unwrap_or(st.count);
+
+        let qwen8b_ready = self
+            .embeddings
+            .iter()
+            .find(|e| e.index == DEFAULT_QWEN8B_INDEX)
+            .and_then(|spec| {
+                let info = st.indexes.get(&spec.index)?;
+                if info.count == 0 {
+                    return None;
+                }
+                let cov = if base_count == 0 {
+                    1.0
+                } else {
+                    info.count as f64 / base_count as f64
+                };
+                (cov >= spec.min_coverage).then_some(())
+            })
+            .is_some();
 
         let mut active = Vec::new();
         for spec in &self.embeddings {
+            if qwen8b_ready && spec.index == DEFAULT_QWEN2B_INDEX {
+                continue;
+            }
             let Some(info) = st.indexes.get(&spec.index) else {
                 continue;
             };
@@ -557,8 +589,11 @@ impl PanClient {
         // `pand` restarted. Propagate known non-zero dims across stores (and fall
         // back to known standard index dims) so unloaded stores remain discoverable.
         let mut known_dims: HashMap<String, usize> = HashMap::from([
+            ("qwen3-vl-embedding-8b".to_string(), 4096),
             ("qwen3-vl-embedding-2b".to_string(), 2048),
             ("dinov3-vith16plus-s512-clsmean".to_string(), 2560),
+            ("siglip2-so400m-patch14-384".to_string(), 1152),
+            ("topiq-nr".to_string(), 1),
             ("color-light-craft-v1".to_string(), 48),
             ("pose-depth-geo-v1".to_string(), 48),
             ("buffalo-l-primary-v1".to_string(), 512),
@@ -599,15 +634,25 @@ impl PanClient {
             if !any_configured {
                 continue;
             }
-            let (dim, count) = indexes
+            let max_core_count = self
+                .embeddings
+                .iter()
+                .filter(|e| !e.raw)
+                .filter_map(|e| indexes.get(&e.index).map(|i| i.count))
+                .max();
+            let primary_dim = indexes
                 .get(primary)
                 .or_else(|| {
                     self.embeddings
                         .iter()
                         .find_map(|e| indexes.get(&e.index))
                 })
-                .map(|i| (if i.dim > 0 { i.dim } else { DEFAULT_DIM }, i.count))
-                .unwrap_or((DEFAULT_DIM, 0));
+                .map(|i| if i.dim > 0 { i.dim } else { DEFAULT_DIM })
+                .unwrap_or(DEFAULT_DIM);
+            let count = max_core_count
+                .or_else(|| indexes.values().map(|i| i.count).max())
+                .unwrap_or(0);
+            let dim = primary_dim;
 
             let slug = format!("{}/{}", st.org, st.store);
             stores.push(PanStoreMeta {
@@ -1064,10 +1109,16 @@ impl PanClient {
         Ok(())
     }
 
-    /// Embed text via `iris` (`POST {iris_url}/percept/embed`) into the primary
-    /// multimodal embedding space, attaching `ServiceToken` when available.
+    /// Embed text via `iris` into the active primary multimodal embedding space
+    /// (`/percept/embed-8b` for `qwen3-vl-embedding-8b`, `/percept/embed` otherwise),
+    /// attaching `ServiceToken` when available.
     pub fn embed_text(&self, text: &str) -> anyhow::Result<Vec<f32>> {
-        let url = format!("{}/percept/embed", self.iris_url);
+        let route = if self.primary_index() == DEFAULT_QWEN8B_INDEX {
+            "percept/embed-8b"
+        } else {
+            "percept/embed"
+        };
+        let url = format!("{}/{route}", self.iris_url);
         let text_owned = text.to_string();
         let resp = self
             .send_with_service_token(|c| {
@@ -1078,11 +1129,11 @@ impl PanClient {
             .error_for_status()?
             .json::<IrisEmbedResponse>()?;
         if resp.vector.is_empty() {
-            anyhow::bail!("iris /percept/embed returned an empty vector");
+            anyhow::bail!("iris /{route} returned an empty vector");
         }
         if resp.dim != 0 && resp.dim != resp.vector.len() {
             anyhow::bail!(
-                "iris /percept/embed dim {} != vector length {}",
+                "iris /{route} dim {} != vector length {}",
                 resp.dim,
                 resp.vector.len()
             );
@@ -1091,7 +1142,7 @@ impl PanClient {
     }
 
     /// Search nearest archive images in `pand` by either text (embedded via `pand`'s
-    /// configured embedder, falling back to `iris` `/percept/embed`) or a pre-computed
+    /// configured default embedder, falling back to `iris`) or a pre-computed
     /// primary vector, returning `(canonical_iri, similarity)`.
     pub fn search_neighbors(
         &self,
@@ -1102,9 +1153,12 @@ impl PanClient {
     ) -> anyhow::Result<Vec<(String, f64)>> {
         let url = format!("{}/pan/search", self.pan_url);
         let clamped_k = k.clamp(1, 100);
+        // When searching by text, omit `index` so `pand` uses whichever text
+        // embedder (`embed` or `embed-8b`) is currently active.
+        let index_override = vector.map(|_| self.primary_index());
         let body = PanSearchRequest {
             store: pan_store,
-            index: Some(self.primary_index()),
+            index: index_override,
             text,
             vector,
             k: clamped_k,
@@ -1200,5 +1254,75 @@ mod tests {
         assert_eq!(parsed[1].0, "xyz9");
         assert!((parsed[1].1[1] - 0.6).abs() < 1e-2);
         assert!((parsed[1].1[2] - 0.8).abs() < 1e-2);
+    }
+
+    #[test]
+    fn active_indexes_prefers_8b_when_covered_and_falls_back_to_2b_during_backfill() {
+        let client = PanClient::new("http://127.0.0.1:7403", Vec::new());
+
+        // Case 1: Store with >= 80% 8B coverage (e.g. roland/corpus) selects 8B and omits redundant 2B.
+        let full_8b = PanStoreMeta {
+            org: "roland".into(),
+            store: "corpus".into(),
+            slug: "roland/corpus".into(),
+            dim: 4096,
+            count: 42957,
+            indexes: HashMap::from([
+                ("qwen3-vl-embedding-8b".into(), PanIndexMeta { dim: 4096, count: 42957 }),
+                ("qwen3-vl-embedding-2b".into(), PanIndexMeta { dim: 2048, count: 42279 }),
+                ("dinov3-vith16plus-s512-clsmean".into(), PanIndexMeta { dim: 2560, count: 42957 }),
+                ("siglip2-so400m-patch14-384".into(), PanIndexMeta { dim: 1152, count: 42957 }),
+            ]),
+        };
+        let names_full: Vec<String> = client
+            .active_indexes_for_store(&full_8b)
+            .into_iter()
+            .map(|(n, _)| n)
+            .collect();
+        assert!(names_full.contains(&"qwen3-vl-embedding-8b".to_string()));
+        assert!(!names_full.contains(&"qwen3-vl-embedding-2b".to_string()));
+
+        // Case 2: Legacy soul store mid-backfill (20% 8B, 100% 2B) keeps 2B active until 8B >= 80%.
+        let mid_backfill = PanStoreMeta {
+            org: "alpha".into(),
+            store: "alice".into(),
+            slug: "alpha/alice".into(),
+            dim: 4096,
+            count: 10000,
+            indexes: HashMap::from([
+                ("qwen3-vl-embedding-8b".into(), PanIndexMeta { dim: 4096, count: 2000 }),
+                ("qwen3-vl-embedding-2b".into(), PanIndexMeta { dim: 2048, count: 10000 }),
+                ("dinov3-vith16plus-s512-clsmean".into(), PanIndexMeta { dim: 2560, count: 10000 }),
+            ]),
+        };
+        let names_mid: Vec<String> = client
+            .active_indexes_for_store(&mid_backfill)
+            .into_iter()
+            .map(|(n, _)| n)
+            .collect();
+        assert!(!names_mid.contains(&"qwen3-vl-embedding-8b".to_string()));
+        assert!(names_mid.contains(&"qwen3-vl-embedding-2b".to_string()));
+
+        // Case 3: New post-cutover store (100% 8B, 0% 2B) works cleanly with zero 2B vectors.
+        let post_cutover = PanStoreMeta {
+            org: "alpha".into(),
+            store: "bob".into(),
+            slug: "alpha/bob".into(),
+            dim: 4096,
+            count: 500,
+            indexes: HashMap::from([
+                ("qwen3-vl-embedding-8b".into(), PanIndexMeta { dim: 4096, count: 500 }),
+                ("dinov3-vith16plus-s512-clsmean".into(), PanIndexMeta { dim: 2560, count: 500 }),
+            ]),
+        };
+        let names_post: Vec<String> = client
+            .active_indexes_for_store(&post_cutover)
+            .into_iter()
+            .map(|(n, _)| n)
+            .collect();
+        assert_eq!(
+            names_post,
+            vec!["qwen3-vl-embedding-8b".to_string(), "dinov3-vith16plus-s512-clsmean".to_string()]
+        );
     }
 }

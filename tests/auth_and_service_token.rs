@@ -870,6 +870,20 @@ async fn service_token_caches_refreshes_once_on_401_and_authenticates_pand_and_i
                 .into_response()
             }),
         )
+        .route(
+            "/percept/embed-8b",
+            post(|State(st): State<MockUpstreamState>, headers: HeaderMap| async move {
+                st.embed_calls.fetch_add(1, Ordering::SeqCst);
+                if let Err(r) = require_bearer(&headers, &st.expected_token) {
+                    return r;
+                }
+                Json(json!({
+                    "vector": [0.5, 0.5, 0.5, 0.5],
+                    "dim": 4
+                }))
+                .into_response()
+            }),
+        )
         .with_state(state.clone());
 
     let upstream_url = spawn_server(mock_router).await;
