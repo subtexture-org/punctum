@@ -41,7 +41,7 @@ from pydantic import BaseModel, Field
 
 from modules import prompt_parser, script_callbacks, scripts, shared
 
-EXTENSION_VERSION = "0.4.4"
+EXTENSION_VERSION = "0.4.6"
 KREA2_TAP_LAYERS = [2, 5, 8, 11, 14, 17, 20, 23, 26, 29, 32, 35]
 DEFAULT_TAPS = [7, 8, 9, 10]  # layers [23, 26, 29, 32] (64%-89% depth)
 DEFAULT_DIT_STEER_STEPS = [2, 3, 4, 5]  # mid-denoising visual craft window (skip step 1 & steps 6..8)
@@ -167,9 +167,9 @@ def _decode_f16le_b64(b64: str) -> torch.Tensor:
 
 
 def _spherical_steer_tokens(
-    tokens: torch.Tensor, steer_unit: torch.Tensor, eta: float
+    tokens: torch.Tensor, steer_unit: torch.Tensor, eta: float, replace_mode: bool = False
 ) -> torch.Tensor:
-    """Apply norm-preserving tangential rotation on S^{D-1} to token matrix `[N, D]`.
+    """Apply norm-preserving tangential rotation (or pure direction replacement) on S^{D-1} to `[N, D]`.
 
     Processes in fixed `STEER_TOKEN_CHUNK` row slices under `torch.no_grad()` so large
     2K/batch DiT spatial token matrices (`N ~ 12k..50k, D = 6144`) never spike PyTorch's
@@ -182,18 +182,22 @@ def _spherical_steer_tokens(
         v = steer_unit.to(device=tokens.device, dtype=torch.float32)
         v_hat = v / torch.linalg.norm(v).clamp(min=1e-8)
         eta_f = float(eta)
+        sign_f = -1.0 if eta_f < 0.0 else 1.0
 
         for start in range(0, n_rows, STEER_TOKEN_CHUNK):
             end = min(start + STEER_TOKEN_CHUNK, n_rows)
             h = tokens[start:end].float()
             norms = torch.linalg.norm(h, dim=-1, keepdim=True)
             active = norms.squeeze(-1) > 1e-7
-            h_hat = h / norms.clamp(min=1e-8)
-            proj = (h_hat * v_hat).sum(dim=-1, keepdim=True)
-            # In-place fused tangent step: rotated = h_hat + eta * (v_hat - proj * h_hat)
-            rotated = h_hat.mul_(1.0 - eta_f * proj).add_(v_hat, alpha=eta_f)
-            rotated.div_(torch.linalg.norm(rotated, dim=-1, keepdim=True).clamp(min=1e-8))
-            rotated.mul_(norms)
+            if replace_mode:
+                rotated = (v_hat * sign_f).unsqueeze(0).expand_as(h) * norms
+            else:
+                h_hat = h / norms.clamp(min=1e-8)
+                proj = (h_hat * v_hat).sum(dim=-1, keepdim=True)
+                # In-place fused tangent step: rotated = h_hat + eta * (v_hat - proj * h_hat)
+                rotated = h_hat.mul_(1.0 - eta_f * proj).add_(v_hat, alpha=eta_f)
+                rotated.div_(torch.linalg.norm(rotated, dim=-1, keepdim=True).clamp(min=1e-8))
+                rotated.mul_(norms)
             if not bool(active.all()):
                 rotated = torch.where(active.unsqueeze(-1), rotated, h)
             out[start:end] = rotated.to(orig_dtype)
@@ -235,6 +239,28 @@ def _parse_steer_payload(
                 steps_clean = sorted({int(s) for s in val if int(s) >= 1})
                 if steps_clean:
                     dit_steps = steps_clean
+                continue
+            if key == "_latent_init" and val is not None:
+                if isinstance(val, (int, float)) and np.isfinite(float(val)):
+                    meta["_latent_init"] = float(val)
+                elif isinstance(val, str):
+                    s_low = val.strip().lower()
+                    if s_low in ("zero", "null"):
+                        meta["_latent_init"] = 0.0
+                    elif s_low == "black":
+                        meta["_latent_init"] = -2.0
+                    elif s_low == "white":
+                        meta["_latent_init"] = 2.0
+                    elif _is_float(s_low):
+                        meta["_latent_init"] = float(s_low)
+                continue
+            if key == "_cond_mode" and isinstance(val, str):
+                mode_low = val.strip().lower()
+                if mode_low in ("rotate", "replace"):
+                    meta["_cond_mode"] = mode_low
+                continue
+            if key == "_zero_other_taps" and isinstance(val, bool):
+                meta["_zero_other_taps"] = val
                 continue
             if key.startswith("_"):
                 continue
@@ -912,6 +938,19 @@ class PunctumSteerScript(scripts.Script):
             vector_b64, tap_indices, float(eta)
         )
 
+        # Optional deterministic constant latent initialization (e.g. 0.0 null, -2.0 dark, +2.0 bright).
+        latent_init_val = steer_meta.get("_latent_init")
+        latent_init_applied = False
+        if isinstance(latent_init_val, float) and np.isfinite(latent_init_val):
+            with torch.no_grad():
+                for kw_name in ("x", "noise"):
+                    lat_t = kwargs.get(kw_name)
+                    if isinstance(lat_t, torch.Tensor):
+                        lat_t.fill_(latent_init_val)
+                        latent_init_applied = True
+            if latent_init_applied:
+                p.extra_generation_params["Punctum Latent Init"] = round(latent_init_val, 4)
+
         # Stage 2: Optional S_vis visual-craft shell steering on SingleStreamDiT image tokens.
         active_dit_blocks = self._attach_dit_steer(
             p, kwargs.get("x"), dit_map, dit_eta, dit_steps
@@ -929,8 +968,12 @@ class PunctumSteerScript(scripts.Script):
 
         # Stage 1: M_core semantic steering on Qwen3 conditioning taps.
         stage1_applied = False
+        replace_cond = steer_meta.get("_cond_mode") == "replace"
+        zero_other_taps = bool(steer_meta.get("_zero_other_taps", False))
         eta_clamped = max(-MAX_STEER_ETA, min(MAX_STEER_ETA, float(eta)))
-        if abs(float(eta)) >= 1e-6 and steer_map:
+        if (abs(float(eta)) >= 1e-6 or replace_cond) and steer_map:
+            if replace_cond and abs(eta_clamped) < 1e-6:
+                eta_clamped = 1.0
             cond_obj = kwargs.get("c")
             if cond_obj is not None:
                 def steer_tensor(t: torch.Tensor) -> torch.Tensor:
@@ -948,13 +991,17 @@ class PunctumSteerScript(scripts.Script):
                         base_t = t
                     cloned = base_t.clone()
                     d_hidden = cloned.shape[2]
+                    if zero_other_taps:
+                        for ti_all in range(len(KREA2_TAP_LAYERS)):
+                            if ti_all not in steer_map:
+                                cloned[:, ti_all, :] = 0
                     for tap_idx, v in steer_map.items():
                         if v.numel() != d_hidden:
                             raise ValueError(
                                 f"Punctum Steer vector dim {v.numel()} != Krea2 hidden dim {d_hidden}"
                             )
                         cloned[:, tap_idx, :] = _spherical_steer_tokens(
-                            cloned[:, tap_idx, :], v, eta_clamped
+                            cloned[:, tap_idx, :], v, eta_clamped, replace_mode=replace_cond
                         )
                     setattr(cloned, "_punctum_unsteered", base_t)
                     return cloned
@@ -988,11 +1035,13 @@ class PunctumSteerScript(scripts.Script):
                             rewrite_schedules(sched_list)
                 stage1_applied = True
                 p.extra_generation_params["Punctum Steer Eta"] = round(eta_clamped, 4)
+                if replace_cond:
+                    p.extra_generation_params["Punctum Cond Mode"] = "replace"
                 p.extra_generation_params["Punctum Steer Taps"] = ",".join(
                     str(t) for t in sorted(steer_map.keys())
                 )
 
-        if stage1_applied or active_dit_blocks:
+        if stage1_applied or active_dit_blocks or latent_init_applied:
             p.extra_generation_params["Punctum Steer Version"] = EXTENSION_VERSION
             if steer_meta.get("judge"):
                 p.extra_generation_params["Punctum Steer Judge"] = str(steer_meta["judge"])
